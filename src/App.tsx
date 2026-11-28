@@ -210,6 +210,11 @@ export default function App() {
   const isSyncingRef =
     useRef<boolean>(false);
 
+  // Avoid re-fetching full chat history every time the user switches chats.
+  // The incremental sync keeps cached chats fresh; this TTL is a safety refresh.
+  const chatHistoryFetchedAtRef =
+    useRef<Record<string, number>>({});
+
   const handleSelectChatRef =
     useRef<(chatId: string) => void>(() => {});
 
@@ -1579,17 +1584,29 @@ export default function App() {
       // is visible. Clearing the badge locally here is instant; avoid sending
       // a duplicate POST /read from both App and ChatWindow.
 
-      apiFetchMessages(
-        chatId
-      )
-        .then(
-          (
-            mRes
-          ) => {
-            if (
-              mRes &&
-              mRes.messages
-            ) {
+      const hasCachedMessages =
+        Array.isArray(messagesMap[chatId]) &&
+        messagesMap[chatId].length > 0;
+      const lastHistoryFetch =
+        chatHistoryFetchedAtRef.current[chatId] || 0;
+      const shouldRefreshHistory =
+        !hasCachedMessages ||
+        Date.now() - lastHistoryFetch > 60000;
+
+      if (shouldRefreshHistory) {
+        chatHistoryFetchedAtRef.current[chatId] = Date.now();
+
+        apiFetchMessages(
+          chatId
+        )
+          .then(
+            (
+              mRes
+            ) => {
+              if (
+                mRes &&
+                mRes.messages
+              ) {
               setMessagesMap(
                 (prev) => ({
                   ...prev,
@@ -1625,10 +1642,13 @@ export default function App() {
                   )
                 );
               }
+              }
             }
-          }
-        )
-        .catch(() => {});
+          )
+          .catch(() => {
+            delete chatHistoryFetchedAtRef.current[chatId];
+          });
+      }
     };
 
   useEffect(() => {
