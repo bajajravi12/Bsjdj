@@ -14,7 +14,6 @@ import { Bell, X } from 'lucide-react';
 import {
   registerServiceWorker,
   showNativeNotification,
-  seedHistoricMessageIds,
   markMessageAsNotified,
   isMessageNotified,
   subscribePushManager
@@ -33,7 +32,6 @@ import {
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
-  apiMarkRead,
   clearAuthToken,
   getAuthToken
 } from './services/api';
@@ -394,9 +392,9 @@ export default function App() {
           const data = await apiFetchChats();
           if (data && Array.isArray(data.chats)) {
             fetchedChats = data.chats;
-            if (fetchedChats.length > 0 || attempt === 3) {
-              break;
-            }
+            // An empty chat list is a valid response. Do not retry it:
+            // retries are reserved for failed/invalid requests.
+            break;
           }
         } catch {}
 
@@ -438,37 +436,9 @@ export default function App() {
 
       setChats(fetchedChats);
 
-      // Load the complete persisted message history for every restored chat.
-      fetchedChats.forEach(
-        (chat: Chat) => {
-          apiFetchMessages(chat.id)
-            .then((mRes) => {
-              if (
-                mRes &&
-                mRes.messages
-              ) {
-                seedHistoricMessageIds(
-                  mRes.messages.map(
-                    (m: Message) => m.id
-                  )
-                );
-
-                setMessagesMap(
-                  (prev) => ({
-                    ...prev,
-                    [chat.id]:
-                      mergeServerAndLocalMessages(
-                        prev[chat.id] || [],
-                        mRes.messages,
-                        deletedMessageIdsRef.current
-                      )
-                  })
-                );
-              }
-            })
-            .catch(() => {});
-        }
-      );
+      // Do not fetch every chat's full history on login. Keep the local
+      // cache for instant display and load/refresh messages only when a chat
+      // is actually opened. This avoids N history requests for N chats.
     };
 
     loadAccountData().catch(() => {});
@@ -1087,6 +1057,11 @@ export default function App() {
 
     const pollSync =
       async () => {
+        // SSE is the instant path. Avoid background database polling while
+        // the app is hidden; visibility/focus handlers sync immediately.
+        if (document.visibilityState !== 'visible') {
+          return;
+        }
         if (isSyncingRef.current) {
           return;
         }
@@ -1337,16 +1312,13 @@ export default function App() {
     pollSync();
 
     /*
-     * Polling is now the fallback realtime mechanism (15s), since SSE
-     * broadcast via in-memory activeStreams only works when sender and
-     * recipient happen to land on the same Worker instance — which
-     * Cloudflare does not guarantee. Incremental /api/sync makes this
-     * cheap even at this frequency (usually 0 new rows per call).
+     * SSE is the instant path. Use a 20-second foreground fallback instead
+     * of a 6-second loop. Hidden tabs stop polling and catch up on return.
      */
     const syncInterval =
       setInterval(
         pollSync,
-        6000
+        20000
       );
 
     const handleVisibilityChange =
@@ -1603,25 +1575,9 @@ export default function App() {
         )
       );
 
-      // Mark incoming messages read immediately when the user opens the chat.
-      // This clears the badge and emits read receipts without waiting for a timer.
-      apiMarkRead(chatId).then((success) => {
-        if (!success) return;
-        setMessagesMap((prev) => ({
-          ...prev,
-          [chatId]: (prev[chatId] || []).map((message) =>
-            message.senderId !== currentUser?.id &&
-            message.status !== 'read'
-              ? { ...message, status: 'read' }
-              : message
-          )
-        }));
-        setChats((prev) =>
-          (prev || []).map((chat) =>
-            chat.id === chatId ? { ...chat, unreadCount: 0 } : chat
-          )
-        );
-      }).catch(() => {});
+      // ChatWindow owns the server read-receipt call when the conversation
+      // is visible. Clearing the badge locally here is instant; avoid sending
+      // a duplicate POST /read from both App and ChatWindow.
 
       apiFetchMessages(
         chatId
