@@ -1056,6 +1056,32 @@ export default function App() {
               'online'
             ).catch(() => {});
 
+            // Reconcile current contacts after SSE reconnect so presence is
+            // not dependent solely on events emitted before this connection.
+            apiFetchPresence(
+              Array.from(new Set(
+                (chatsRef.current || [])
+                  .flatMap((chat) => chat.memberIds || [])
+                  .filter((id) => id && id !== currentUser.id)
+              ))
+            ).then((presenceRes) => {
+              const presenceById = new Map(
+                (presenceRes?.presence || []).map((item: any) => [item.userId, item])
+              );
+              if (!presenceById.size) return;
+              setChats((prev) => (prev || []).map((chat) => ({
+                ...chat,
+                members: (chat.members || []).map((member) => {
+                  const current = presenceById.get(member.id) as any;
+                  return current ? {
+                    ...member,
+                    status: current.status,
+                    lastSeen: current.lastSeen
+                  } : member;
+                })
+              })));
+            }).catch(() => {});
+
             // Note: we deliberately do NOT trigger apiSync() here
             // anymore. When the realtime connection is unstable and
             // reconnects frequently, this handler used to fire just as
