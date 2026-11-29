@@ -29,6 +29,7 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
+  apiFetchPresence,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
@@ -436,6 +437,33 @@ export default function App() {
           if (syncRes.timestamp) {
             lastSyncTimestampRef.current = syncRes.timestamp;
           }
+        }
+      } catch {}
+
+      // Hydrate current member presence from the server snapshot.
+      // This is required because SSE only delivers future changes and the
+      // initial chat payload can contain stale online/offline values.
+      try {
+        const memberIds = Array.from(new Set(
+          fetchedChats.flatMap((chat) => chat.memberIds || [])
+            .filter((id) => id && id !== currentUser.id)
+        ));
+        if (memberIds.length) {
+          const presenceRes = await apiFetchPresence(memberIds);
+          const presenceById = new Map(
+            (presenceRes?.presence || []).map((item: any) => [item.userId, item])
+          );
+          fetchedChats = fetchedChats.map((chat) => ({
+            ...chat,
+            members: (chat.members || []).map((member) => {
+              const current = presenceById.get(member.id) as any;
+              return current ? {
+                ...member,
+                status: current.status,
+                lastSeen: current.lastSeen
+              } : member;
+            })
+          }));
         }
       } catch {}
 
