@@ -1317,13 +1317,14 @@ export default function App() {
     pollSync();
 
     /*
-     * SSE is the instant path. Use a 20-second foreground fallback instead
-     * of a 6-second loop. Hidden tabs stop polling and catch up on return.
+     * SSE is preferred, but Worker-isolate-local broadcast can miss events.
+     * Keep a 3-second foreground safety poll until cross-isolate realtime
+     * is implemented. Hidden tabs stop polling and catch up on return.
      */
     const syncInterval =
       setInterval(
         pollSync,
-        20000
+        3000
       );
 
     const handleVisibilityChange =
