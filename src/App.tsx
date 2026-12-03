@@ -1359,11 +1359,12 @@ export default function App() {
      * Hidden tabs stop polling and catch up immediately when they return.
      * A short interval here multiplies D1 reads even when nobody is chatting.
      */
+    // When SSE is healthy, do not poll D1 in the background. Keep the
+    // 30-second safety poll only while realtime is disconnected/reconnecting.
     const syncInterval =
-      setInterval(
-        pollSync,
-        30000
-      );
+      connectionStatus === 'connected'
+        ? null
+        : setInterval(pollSync, 30000);
 
     const handleVisibilityChange =
       () => {
@@ -1386,9 +1387,9 @@ export default function App() {
     );
 
     return () => {
-      clearInterval(
-        syncInterval
-      );
+      if (syncInterval) {
+        clearInterval(syncInterval);
+      }
 
       document.removeEventListener(
         'visibilitychange',
@@ -1402,7 +1403,8 @@ export default function App() {
     };
   }, [
     isLoggedIn,
-    currentUser?.id
+    currentUser?.id,
+    connectionStatus
   ]);
 
   /*
