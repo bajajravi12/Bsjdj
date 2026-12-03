@@ -419,8 +419,22 @@ export default function App() {
       // unread queries and loaded up to 100 messages for every conversation.
       // Messages are fetched when a chat is opened; anything changed after
       // this snapshot is picked up by incremental sync.
-      lastSyncTimestampRef.current =
-        fetchedSnapshotTimestamp || new Date().toISOString();
+      if (fetchedSnapshotTimestamp) {
+        lastSyncTimestampRef.current = fetchedSnapshotTimestamp;
+      } else {
+        // Preserve the full-sync recovery path only when the chat snapshot
+        // endpoint failed or an older Worker did not return a cursor.
+        try {
+          const recovery = await apiSync();
+          if (recovery && Array.isArray(recovery.chats)) {
+            const merged = new Map<string, Chat>();
+            for (const chat of fetchedChats) merged.set(chat.id, chat);
+            for (const chat of recovery.chats as Chat[]) merged.set(chat.id, chat);
+            fetchedChats = Array.from(merged.values());
+            lastSyncTimestampRef.current = recovery.timestamp || '';
+          }
+        } catch {}
+      }
 
       // Hydrate current member presence from the server snapshot.
       // This is required because SSE only delivers future changes and the
@@ -1102,6 +1116,12 @@ export default function App() {
         // SSE is the instant path. Avoid background database polling while
         // the app is hidden; visibility/focus handlers sync immediately.
         if (document.visibilityState !== 'visible') {
+          return;
+        }
+        // Wait until the initial chat snapshot has established a server
+        // cursor. Otherwise the fallback poll could race login and perform
+        // another full account snapshot.
+        if (!lastSyncTimestampRef.current) {
           return;
         }
         if (isSyncingRef.current) {
