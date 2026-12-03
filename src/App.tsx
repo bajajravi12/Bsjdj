@@ -14,7 +14,6 @@ import { Bell, X } from 'lucide-react';
 import {
   registerServiceWorker,
   showNativeNotification,
-  seedHistoricMessageIds,
   markMessageAsNotified,
   isMessageNotified,
   subscribePushManager
@@ -30,10 +29,10 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
+  apiFetchPresence,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
-  apiMarkRead,
   clearAuthToken,
   getAuthToken
 } from './services/api';
@@ -212,6 +211,11 @@ export default function App() {
   const isSyncingRef =
     useRef<boolean>(false);
 
+  // Avoid re-fetching full chat history every time the user switches chats.
+  // The incremental sync keeps cached chats fresh; this TTL is a safety refresh.
+  const chatHistoryFetchedAtRef =
+    useRef<Record<string, number>>({});
+
   const handleSelectChatRef =
     useRef<(chatId: string) => void>(() => {});
 
@@ -385,6 +389,7 @@ export default function App() {
       }
 
       let fetchedChats: Chat[] = [];
+      let fetchedSnapshotTimestamp = '';
 
       // A transient /api/chats failure must never make an existing account
       // appear to have no conversations. Retry before accepting an empty
@@ -394,9 +399,11 @@ export default function App() {
           const data = await apiFetchChats();
           if (data && Array.isArray(data.chats)) {
             fetchedChats = data.chats;
-            if (fetchedChats.length > 0 || attempt === 3) {
-              break;
-            }
+            fetchedSnapshotTimestamp =
+              typeof data.timestamp === 'string' ? data.timestamp : '';
+            // An empty chat list is a valid response. Do not retry it:
+            // retries are reserved for failed/invalid requests.
+            break;
           }
         } catch {}
 
@@ -407,68 +414,60 @@ export default function App() {
         }
       }
 
-      // Use a fresh full sync as a second source of truth. This is
-      // especially important on another device where there is no local
-      // chat cache.
+      // /api/chats returns the server-side snapshot cursor. Reusing it
+      // avoids a second full /api/sync snapshot that repeated chat/member/
+      // unread queries and loaded up to 100 messages for every conversation.
+      // Messages are fetched when a chat is opened; anything changed after
+      // this snapshot is picked up by incremental sync.
+      if (fetchedSnapshotTimestamp) {
+        lastSyncTimestampRef.current = fetchedSnapshotTimestamp;
+      } else {
+        // Preserve the full-sync recovery path only when the chat snapshot
+        // endpoint failed or an older Worker did not return a cursor.
+        try {
+          const recovery = await apiSync();
+          if (recovery && Array.isArray(recovery.chats)) {
+            const merged = new Map<string, Chat>();
+            for (const chat of fetchedChats) merged.set(chat.id, chat);
+            for (const chat of recovery.chats as Chat[]) merged.set(chat.id, chat);
+            fetchedChats = Array.from(merged.values());
+            lastSyncTimestampRef.current = recovery.timestamp || '';
+          }
+        } catch {}
+      }
+
+      // Hydrate current member presence from the server snapshot.
+      // This is required because SSE only delivers future changes and the
+      // initial chat payload can contain stale online/offline values.
       try {
-        const syncRes = await apiSync();
-        if (
-          syncRes &&
-          Array.isArray(syncRes.chats)
-        ) {
-          const chatMap = new Map<string, Chat>();
-
-          for (const chat of fetchedChats) {
-            chatMap.set(chat.id, chat);
-          }
-
-          for (const chat of syncRes.chats as Chat[]) {
-            chatMap.set(chat.id, chat);
-          }
-
-          fetchedChats = Array.from(chatMap.values());
-
-          // Save the server cursor from the initial snapshot. Without this,
-          // the first background poll can accidentally run another full sync.
-          if (syncRes.timestamp) {
-            lastSyncTimestampRef.current = syncRes.timestamp;
-          }
+        const memberIds = Array.from(new Set(
+          fetchedChats.flatMap((chat) => chat.memberIds || [])
+            .filter((id) => id && id !== currentUser.id)
+        ));
+        if (memberIds.length) {
+          const presenceRes = await apiFetchPresence(memberIds);
+          const presenceById = new Map(
+            (presenceRes?.presence || []).map((item: any) => [item.userId, item])
+          );
+          fetchedChats = fetchedChats.map((chat) => ({
+            ...chat,
+            members: (chat.members || []).map((member) => {
+              const current = presenceById.get(member.id) as any;
+              return current ? {
+                ...member,
+                status: current.status,
+                lastSeen: current.lastSeen
+              } : member;
+            })
+          }));
         }
       } catch {}
 
       setChats(fetchedChats);
 
-      // Load the complete persisted message history for every restored chat.
-      fetchedChats.forEach(
-        (chat: Chat) => {
-          apiFetchMessages(chat.id)
-            .then((mRes) => {
-              if (
-                mRes &&
-                mRes.messages
-              ) {
-                seedHistoricMessageIds(
-                  mRes.messages.map(
-                    (m: Message) => m.id
-                  )
-                );
-
-                setMessagesMap(
-                  (prev) => ({
-                    ...prev,
-                    [chat.id]:
-                      mergeServerAndLocalMessages(
-                        prev[chat.id] || [],
-                        mRes.messages,
-                        deletedMessageIdsRef.current
-                      )
-                  })
-                );
-              }
-            })
-            .catch(() => {});
-        }
-      );
+      // Do not fetch every chat's full history on login. Keep the local
+      // cache for instant display and load/refresh messages only when a chat
+      // is actually opened. This avoids N history requests for N chats.
     };
 
     loadAccountData().catch(() => {});
@@ -1053,12 +1052,38 @@ export default function App() {
               'online'
             ).catch(() => {});
 
+            // Reconcile current contacts after SSE reconnect so presence is
+            // not dependent solely on events emitted before this connection.
+            apiFetchPresence(
+              Array.from(new Set(
+                (chatsRef.current || [])
+                  .flatMap((chat) => chat.memberIds || [])
+                  .filter((id) => id && id !== currentUser.id)
+              ))
+            ).then((presenceRes) => {
+              const presenceById = new Map(
+                (presenceRes?.presence || []).map((item: any) => [item.userId, item])
+              );
+              if (!presenceById.size) return;
+              setChats((prev) => (prev || []).map((chat) => ({
+                ...chat,
+                members: (chat.members || []).map((member) => {
+                  const current = presenceById.get(member.id) as any;
+                  return current ? {
+                    ...member,
+                    status: current.status,
+                    lastSeen: current.lastSeen
+                  } : member;
+                })
+              })));
+            }).catch(() => {});
+
             // Note: we deliberately do NOT trigger apiSync() here
             // anymore. When the realtime connection is unstable and
             // reconnects frequently, this handler used to fire just as
-            // often — grabbing the same lock the reliable 15s background
-            // poll uses, and never releasing it long enough for that
-            // poll to run. The 5s interval below is now the sole,
+            // often — grabbing the same lock the background
+            // fallback poll uses, and never releasing it long enough for that
+            // poll to run. The interval below is now the sole,
             // uncontended path for catching up on messages/chats/
             // read-receipts, so it can never be starved like this again.
           }
@@ -1077,8 +1102,9 @@ export default function App() {
   /*
    * Background fallback sync.
    *
-   * SSE is the instant path; this 6-second poll is only the cross-instance
-   * fallback for messages and read receipts. Keep it moderate to limit D1 reads.
+   * SSE is the instant path; the 30-second poll is only a cross-instance
+   * recovery fallback for missed messages and read receipts. Keep it slow
+   * enough to avoid unnecessary D1 reads during idle conversations.
    */
   useEffect(() => {
     if (!isLoggedIn || !currentUser) {
@@ -1087,6 +1113,17 @@ export default function App() {
 
     const pollSync =
       async () => {
+        // SSE is the instant path. Avoid background database polling while
+        // the app is hidden; visibility/focus handlers sync immediately.
+        if (document.visibilityState !== 'visible') {
+          return;
+        }
+        // Wait until the initial chat snapshot has established a server
+        // cursor. Otherwise the fallback poll could race login and perform
+        // another full account snapshot.
+        if (!lastSyncTimestampRef.current) {
+          return;
+        }
         if (isSyncingRef.current) {
           return;
         }
@@ -1337,17 +1374,17 @@ export default function App() {
     pollSync();
 
     /*
-     * Polling is now the fallback realtime mechanism (15s), since SSE
-     * broadcast via in-memory activeStreams only works when sender and
-     * recipient happen to land on the same Worker instance — which
-     * Cloudflare does not guarantee. Incremental /api/sync makes this
-     * cheap even at this frequency (usually 0 new rows per call).
+     * SSE/RealtimeHub is the instant delivery path. Keep a conservative
+     * 30-second foreground recovery poll for missed events or reconnect gaps.
+     * Hidden tabs stop polling and catch up immediately when they return.
+     * A short interval here multiplies D1 reads even when nobody is chatting.
      */
+    // When SSE is healthy, do not poll D1 in the background. Keep the
+    // 30-second safety poll only while realtime is disconnected/reconnecting.
     const syncInterval =
-      setInterval(
-        pollSync,
-        6000
-      );
+      connectionStatus === 'connected'
+        ? null
+        : setInterval(pollSync, 30000);
 
     const handleVisibilityChange =
       () => {
@@ -1370,9 +1407,9 @@ export default function App() {
     );
 
     return () => {
-      clearInterval(
-        syncInterval
-      );
+      if (syncInterval) {
+        clearInterval(syncInterval);
+      }
 
       document.removeEventListener(
         'visibilitychange',
@@ -1386,7 +1423,8 @@ export default function App() {
     };
   }, [
     isLoggedIn,
-    currentUser?.id
+    currentUser?.id,
+    connectionStatus
   ]);
 
   /*
@@ -1603,37 +1641,33 @@ export default function App() {
         )
       );
 
-      // Mark incoming messages read immediately when the user opens the chat.
-      // This clears the badge and emits read receipts without waiting for a timer.
-      apiMarkRead(chatId).then((success) => {
-        if (!success) return;
-        setMessagesMap((prev) => ({
-          ...prev,
-          [chatId]: (prev[chatId] || []).map((message) =>
-            message.senderId !== currentUser?.id &&
-            message.status !== 'read'
-              ? { ...message, status: 'read' }
-              : message
-          )
-        }));
-        setChats((prev) =>
-          (prev || []).map((chat) =>
-            chat.id === chatId ? { ...chat, unreadCount: 0 } : chat
-          )
-        );
-      }).catch(() => {});
+      // ChatWindow owns the server read-receipt call when the conversation
+      // is visible. Clearing the badge locally here is instant; avoid sending
+      // a duplicate POST /read from both App and ChatWindow.
 
-      apiFetchMessages(
-        chatId
-      )
-        .then(
-          (
-            mRes
-          ) => {
-            if (
-              mRes &&
-              mRes.messages
-            ) {
+      const hasCachedMessages =
+        Array.isArray(messagesMap[chatId]) &&
+        messagesMap[chatId].length > 0;
+      const lastHistoryFetch =
+        chatHistoryFetchedAtRef.current[chatId] || 0;
+      const shouldRefreshHistory =
+        !hasCachedMessages ||
+        Date.now() - lastHistoryFetch > 60000;
+
+      if (shouldRefreshHistory) {
+        chatHistoryFetchedAtRef.current[chatId] = Date.now();
+
+        apiFetchMessages(
+          chatId
+        )
+          .then(
+            (
+              mRes
+            ) => {
+              if (
+                mRes &&
+                mRes.messages
+              ) {
               setMessagesMap(
                 (prev) => ({
                   ...prev,
@@ -1669,10 +1703,13 @@ export default function App() {
                   )
                 );
               }
+              }
             }
-          }
-        )
-        .catch(() => {});
+          )
+          .catch(() => {
+            delete chatHistoryFetchedAtRef.current[chatId];
+          });
+      }
     };
 
   useEffect(() => {
