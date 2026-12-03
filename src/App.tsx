@@ -389,6 +389,7 @@ export default function App() {
       }
 
       let fetchedChats: Chat[] = [];
+      let fetchedSnapshotTimestamp = '';
 
       // A transient /api/chats failure must never make an existing account
       // appear to have no conversations. Retry before accepting an empty
@@ -398,6 +399,8 @@ export default function App() {
           const data = await apiFetchChats();
           if (data && Array.isArray(data.chats)) {
             fetchedChats = data.chats;
+            fetchedSnapshotTimestamp =
+              typeof data.timestamp === 'string' ? data.timestamp : '';
             // An empty chat list is a valid response. Do not retry it:
             // retries are reserved for failed/invalid requests.
             break;
@@ -411,34 +414,13 @@ export default function App() {
         }
       }
 
-      // Use a fresh full sync as a second source of truth. This is
-      // especially important on another device where there is no local
-      // chat cache.
-      try {
-        const syncRes = await apiSync();
-        if (
-          syncRes &&
-          Array.isArray(syncRes.chats)
-        ) {
-          const chatMap = new Map<string, Chat>();
-
-          for (const chat of fetchedChats) {
-            chatMap.set(chat.id, chat);
-          }
-
-          for (const chat of syncRes.chats as Chat[]) {
-            chatMap.set(chat.id, chat);
-          }
-
-          fetchedChats = Array.from(chatMap.values());
-
-          // Save the server cursor from the initial snapshot. Without this,
-          // the first background poll can accidentally run another full sync.
-          if (syncRes.timestamp) {
-            lastSyncTimestampRef.current = syncRes.timestamp;
-          }
-        }
-      } catch {}
+      // /api/chats returns the server-side snapshot cursor. Reusing it
+      // avoids a second full /api/sync snapshot that repeated chat/member/
+      // unread queries and loaded up to 100 messages for every conversation.
+      // Messages are fetched when a chat is opened; anything changed after
+      // this snapshot is picked up by incremental sync.
+      lastSyncTimestampRef.current =
+        fetchedSnapshotTimestamp || new Date().toISOString();
 
       // Hydrate current member presence from the server snapshot.
       // This is required because SSE only delivers future changes and the
