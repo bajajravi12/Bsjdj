@@ -1085,9 +1085,9 @@ export default function App() {
             // Note: we deliberately do NOT trigger apiSync() here
             // anymore. When the realtime connection is unstable and
             // reconnects frequently, this handler used to fire just as
-            // often — grabbing the same lock the reliable 15s background
-            // poll uses, and never releasing it long enough for that
-            // poll to run. The 5s interval below is now the sole,
+            // often — grabbing the same lock the background
+            // fallback poll uses, and never releasing it long enough for that
+            // poll to run. The interval below is now the sole,
             // uncontended path for catching up on messages/chats/
             // read-receipts, so it can never be starved like this again.
           }
@@ -1106,8 +1106,9 @@ export default function App() {
   /*
    * Background fallback sync.
    *
-   * SSE is the instant path; this 6-second poll is only the cross-instance
-   * fallback for messages and read receipts. Keep it moderate to limit D1 reads.
+   * SSE is the instant path; the 30-second poll is only a cross-instance
+   * recovery fallback for missed messages and read receipts. Keep it slow
+   * enough to avoid unnecessary D1 reads during idle conversations.
    */
   useEffect(() => {
     if (!isLoggedIn || !currentUser) {
