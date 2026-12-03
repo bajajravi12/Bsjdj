@@ -1371,14 +1371,15 @@ export default function App() {
     pollSync();
 
     /*
-     * SSE is preferred, but Worker-isolate-local broadcast can miss events.
-     * Keep a 3-second foreground safety poll until cross-isolate realtime
-     * is implemented. Hidden tabs stop polling and catch up on return.
+     * SSE/RealtimeHub is the instant delivery path. Keep a conservative
+     * 30-second foreground recovery poll for missed events or reconnect gaps.
+     * Hidden tabs stop polling and catch up immediately when they return.
+     * A short interval here multiplies D1 reads even when nobody is chatting.
      */
     const syncInterval =
       setInterval(
         pollSync,
-        3000
+        30000
       );
 
     const handleVisibilityChange =
