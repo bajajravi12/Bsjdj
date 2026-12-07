@@ -286,17 +286,40 @@ async function ensureTables(db: any) {
          ON messages(chat_id, updated_at)`
       ).run();
 
-      // Backfill legacy rows so incremental sync can see old messages too.
+      // Claim this migration in D1 so it runs once across Worker isolates,
+      // rather than rescanning the entire messages table on every cold start.
       await db.prepare(
-        `UPDATE messages
-         SET updated_at = COALESCE(updated_at, iso_date)
-         WHERE updated_at IS NULL`
+        `CREATE TABLE IF NOT EXISTS schema_migrations (
+          name TEXT PRIMARY KEY,
+          applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )`
       ).run();
+
+      const migrationName = 'messages_updated_at_backfill_v1';
+      const claim: any = await db.prepare(
+        `INSERT OR IGNORE INTO schema_migrations (name) VALUES (?)`
+      ).bind(migrationName).run();
+
+      if (Number(claim?.meta?.changes || 0) > 0) {
+        try {
+          // One-time legacy backfill. Never run this on normal requests/cold starts.
+          await db.prepare(
+            `UPDATE messages
+             SET updated_at = COALESCE(updated_at, iso_date)
+             WHERE updated_at IS NULL`
+          ).run();
+        } catch (backfillError) {
+          // Allow a later request to retry if the one-time backfill fails.
+          await db.prepare(
+            `DELETE FROM schema_migrations WHERE name = ?`
+          ).bind(migrationName).run();
+          throw backfillError;
+        }
+      }
     } catch (migrationError) {
       console.error('Messages updated_at migration failed:', migrationError);
       throw migrationError;
     }
-
     tablesInitialized = true;
   } catch (err) {
     console.error('Failed to initialize D1 tables:', err);
