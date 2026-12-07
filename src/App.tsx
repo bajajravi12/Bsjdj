@@ -1346,7 +1346,7 @@ export default function App() {
     const syncInterval =
       setInterval(
         pollSync,
-        6000
+        15000
       );
 
     const handleVisibilityChange =
