@@ -1087,6 +1087,11 @@ export default function App() {
 
     const pollSync =
       async () => {
+        // Background tabs do not need foreground sync traffic; visibility/focus
+        // handlers trigger an immediate catch-up when the app becomes active.
+        if (document.visibilityState !== 'visible') {
+          return;
+        }
         if (isSyncingRef.current) {
           return;
         }
