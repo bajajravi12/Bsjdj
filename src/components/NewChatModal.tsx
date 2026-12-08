@@ -36,25 +36,34 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Fetch registered users matching search query
+  // Debounce directory lookups and do not query until at least 2 characters.
   useEffect(() => {
     if (!isOpen) return;
+    const normalizedQuery = searchQuery.trim();
+    if (normalizedQuery.length < 2) {
+      setUsers([]);
+      setIsLoading(false);
+      return;
+    }
+
     let isMounted = true;
     setIsLoading(true);
-
-    apiSearchUsers(searchQuery)
-      .then((data) => {
-        if (isMounted) {
-          setUsers(data.users || []);
-          setIsLoading(false);
-        }
-      })
-      .catch(() => {
-        if (isMounted) setIsLoading(false);
-      });
+    const timer = setTimeout(() => {
+      apiSearchUsers(normalizedQuery)
+        .then((data) => {
+          if (isMounted) setUsers(data.users || []);
+        })
+        .catch(() => {
+          if (isMounted) setUsers([]);
+        })
+        .finally(() => {
+          if (isMounted) setIsLoading(false);
+        });
+    }, 300);
 
     return () => {
       isMounted = false;
+      clearTimeout(timer);
     };
   }, [isOpen, searchQuery]);
 
