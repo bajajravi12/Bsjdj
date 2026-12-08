@@ -264,7 +264,9 @@ async function ensureTables(db: any) {
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_status ON messages(chat_id, status);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`)
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE);`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_users_name_nocase ON users(name COLLATE NOCASE);`)
     ]);
 
     // Existing D1 databases are not altered by CREATE TABLE IF NOT EXISTS.
@@ -770,26 +772,51 @@ async function getD1NewMessagesForChat(
   if (!db) return [];
 
   try {
-    const rows: any = since
-      ? await db.prepare(
-          `SELECT * FROM messages
-           WHERE chat_id = ?
-             AND updated_at > ?
-             AND (? IS NULL OR updated_at <= ?)
-           ORDER BY updated_at ASC, iso_date ASC
-           LIMIT 500`
-        ).bind(chatId, since, until || null, until || null).all()
-      : await db.prepare(
-          `SELECT * FROM messages
-           WHERE chat_id = ?
-             AND (? IS NULL OR updated_at <= ?)
-           ORDER BY updated_at ASC, iso_date ASC
-           LIMIT 100`
-        ).bind(chatId, until || null, until || null).all();
+    // A small overlap protects against timestamp precision/race boundaries.
+    // The client merges by message ID, so repeated rows are harmless.
+    const sinceMs = since ? Date.parse(since) : NaN;
+    const overlapSince = Number.isFinite(sinceMs)
+      ? new Date(sinceMs - 2000).toISOString()
+      : undefined;
 
-    if (!rows || !rows.results) return [];
+    // Initial snapshot must be the newest 100 messages, not the oldest 100.
+    if (!overlapSince) {
+      return await getD1MessagesForChat(db, chatId);
+    }
 
-    return rows.results.map((m: any) => ({
+    const allRows: any[] = [];
+    let cursorUpdatedAt = overlapSince;
+    let cursorId = '';
+    const pageSize = 500;
+
+    // Keyset pagination: never silently drop rows beyond the former 500 cap.
+    while (true) {
+      const page: any = await db.prepare(
+        `SELECT * FROM messages
+         WHERE chat_id = ?
+           AND updated_at <= ?
+           AND (
+             updated_at > ?
+             OR (updated_at = ? AND id > ?)
+           )
+         ORDER BY updated_at ASC, id ASC
+         LIMIT ?`
+      ).bind(
+        chatId, until || new Date().toISOString(),
+        cursorUpdatedAt, cursorUpdatedAt, cursorId, pageSize
+      ).all();
+
+      const rows = page?.results || [];
+      if (rows.length === 0) break;
+      allRows.push(...rows);
+
+      const last = rows[rows.length - 1];
+      cursorUpdatedAt = last.updated_at;
+      cursorId = last.id;
+      if (rows.length < pageSize) break;
+    }
+
+    return allRows.map((m: any) => ({
       id: m.id,
       clientMsgId: m.client_msg_id,
       chatId: m.chat_id,
@@ -1148,16 +1175,21 @@ export default {
         const query = (url.searchParams.get('q') || '').toLowerCase().trim();
         const currentUserId = decodedUser.id;
 
+        // Avoid expensive unbounded directory scans for empty/one-character input.
+        if (query.length < 2) return jsonResponse({ users: [] });
+
+        // Prefix-only matching can use the NOCASE indexes created at startup.
+        const prefix = query.replace(/[\\%_]/g, (char) => `\\${char}`) + '%';
         let matches: ServerUser[] = [];
         if (env.DB) {
           try {
-            let sql = 'SELECT * FROM users WHERE id != ?';
-            const params: any[] = [currentUserId];
-            if (query) {
-              sql += ' AND (LOWER(name) LIKE ? OR LOWER(username) LIKE ?)';
-              params.push(`%${query}%`, `%${query}%`);
-            }
-            sql += ' LIMIT 50';
+            const sql = `SELECT * FROM users
+              WHERE id != ?
+                AND (username LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  OR name LIKE ? ESCAPE '\\' COLLATE NOCASE)
+              ORDER BY username
+              LIMIT 50`;
+            const params: any[] = [currentUserId, prefix, prefix];
 
             const rows: any = await env.DB.prepare(sql).bind(...params).all();
             if (rows && rows.results) {
