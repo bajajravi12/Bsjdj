@@ -384,91 +384,51 @@ export default function App() {
         deletedMessageIdsRef.current = new Set();
       }
 
+      // One full sync is the source of truth for login hydration.
+      // /api/chats plus /api/sync plus one /api/messages request per chat
+      // duplicated the same D1 reads on every account login.
       let fetchedChats: Chat[] = [];
+      let initialSync: any = null;
 
-      // A transient /api/chats failure must never make an existing account
-      // appear to have no conversations. Retry before accepting an empty
-      // result as authoritative.
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const data = await apiFetchChats();
-          if (data && Array.isArray(data.chats)) {
-            fetchedChats = data.chats;
-            if (fetchedChats.length > 0 || attempt === 3) {
-              break;
-            }
-          }
-        } catch {}
-
-        if (attempt < 3) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, 400 * attempt)
-          );
-        }
-      }
-
-      // Use a fresh full sync as a second source of truth. This is
-      // especially important on another device where there is no local
-      // chat cache.
       try {
-        const syncRes = await apiSync();
-        if (
-          syncRes &&
-          Array.isArray(syncRes.chats)
-        ) {
-          const chatMap = new Map<string, Chat>();
-
-          for (const chat of fetchedChats) {
-            chatMap.set(chat.id, chat);
-          }
-
-          for (const chat of syncRes.chats as Chat[]) {
-            chatMap.set(chat.id, chat);
-          }
-
-          fetchedChats = Array.from(chatMap.values());
-
-          // Save the server cursor from the initial snapshot. Without this,
-          // the first background poll can accidentally run another full sync.
-          if (syncRes.timestamp) {
-            lastSyncTimestampRef.current = syncRes.timestamp;
+        initialSync = await apiSync();
+        if (initialSync && Array.isArray(initialSync.chats)) {
+          fetchedChats = initialSync.chats as Chat[];
+          if (initialSync.timestamp) {
+            lastSyncTimestampRef.current = initialSync.timestamp;
           }
         }
       } catch {}
 
+      // Keep the chat list available if the sync request itself fails.
+      if (!initialSync || !Array.isArray(initialSync.chats)) {
+        try {
+          const data = await apiFetchChats();
+          if (data && Array.isArray(data.chats)) {
+            fetchedChats = data.chats;
+          }
+        } catch {}
+      }
+
       setChats(fetchedChats);
 
-      // Load the complete persisted message history for every restored chat.
-      fetchedChats.forEach(
-        (chat: Chat) => {
-          apiFetchMessages(chat.id)
-            .then((mRes) => {
-              if (
-                mRes &&
-                mRes.messages
-              ) {
-                seedHistoricMessageIds(
-                  mRes.messages.map(
-                    (m: Message) => m.id
-                  )
-                );
-
-                setMessagesMap(
-                  (prev) => ({
-                    ...prev,
-                    [chat.id]:
-                      mergeServerAndLocalMessages(
-                        prev[chat.id] || [],
-                        mRes.messages,
-                        deletedMessageIdsRef.current
-                      )
-                  })
-                );
-              }
-            })
-            .catch(() => {});
+      // The full sync already includes the latest persisted messages for
+      // each chat. Hydrate them directly instead of fetching every chat again.
+      const initialMessagesMap = initialSync?.messagesMap;
+      if (initialMessagesMap && typeof initialMessagesMap === 'object') {
+        for (const [chatId, rawMessages] of Object.entries(initialMessagesMap)) {
+          const messages = (rawMessages || []) as Message[];
+          seedHistoricMessageIds(messages.map((message) => message.id));
+          setMessagesMap((prev) => ({
+            ...prev,
+            [chatId]: mergeServerAndLocalMessages(
+              prev[chatId] || [],
+              messages,
+              deletedMessageIdsRef.current
+            )
+          }));
         }
-      );
+      }
     };
 
     loadAccountData().catch(() => {});
