@@ -28,6 +28,7 @@ async function ensureD1SyncIndexes(db: any): Promise<void> {
     d1SyncIndexesPromise = (async () => {
       await db.batch([
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_updated_at ON messages (chat_id, updated_at)'),
+        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_updated_id ON messages (chat_id, updated_at, id)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_iso_date ON messages (chat_id, iso_date)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages (chat_id, sender_id, status)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender ON messages (chat_id, status, sender_id)'),
