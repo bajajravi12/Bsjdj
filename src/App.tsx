@@ -260,9 +260,40 @@ export default function App() {
         event.data.type === 'OPEN_CHAT' &&
         event.data.chatId
       ) {
-        handleSelectChatRef.current(
-          event.data.chatId
-        );
+        handleSelectChatRef.current(event.data.chatId);
+        return;
+      }
+
+      // A Web Push event can arrive on a different Worker isolate than the
+      // app's SSE stream. Fetch Firebase immediately instead of waiting for
+      // the periodic D1 sync fallback.
+      if (
+        event.data &&
+        event.data.type === 'PUSH_MESSAGE_RECEIVED' &&
+        event.data.chatId
+      ) {
+        const chatId = String(event.data.chatId);
+        apiFetchMessages(chatId).then((result: any) => {
+          if (!result || !Array.isArray(result.messages)) return;
+          const incoming = result.messages as Message[];
+          if (incoming.length) {
+            seedHistoricMessageIds(incoming.map((message) => message.id));
+          }
+          setMessagesMap((prev) => ({
+            ...prev,
+            [chatId]: mergeServerAndLocalMessages(
+              prev[chatId] || [],
+              incoming,
+              deletedMessageIdsRef.current
+            )
+          }));
+          const latest = incoming[incoming.length - 1];
+          if (latest) {
+            setChats((prev) => (prev || []).map((chat) =>
+              chat.id === chatId ? { ...chat, lastMessage: latest } : chat
+            ));
+          }
+        }).catch(() => {});
       }
     };
 
