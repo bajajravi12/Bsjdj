@@ -607,7 +607,8 @@ async function getD1ChatById(db: any, chatId: string): Promise<ServerChat | null
     ).bind(chatId).all();
     const memberIds = (members?.results || []).map((m: any) => m.user_id);
 
-    // Message previews are hydrated from the client cache / Firebase, not D1.\n    const lastMsg: ServerMessage | undefined = undefined;\n\n    const chatObj: ServerChat = {
+    // Message previews are hydrated from the client cache / Firebase, not D1.
+    const lastMsg: ServerMessage | undefined = undefined;
       id: cRow.id,
       name: cRow.name,
       avatar: cRow.avatar || '',
@@ -686,7 +687,8 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         }
       }
 
-      // Avoid D1 message-table scans for unread counts after Firebase cutover.\n      const unreadCount = 0;\n
+      // Avoid D1 message-table scans for unread counts after Firebase cutover.
+      const unreadCount = 0;
       responseChats.push({
         ...chat,
         name: displayName,
@@ -1673,7 +1675,8 @@ export default {
 
         try {
           const firebase = getFirebaseDatabase(env);
-          await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);\n          await firebase.put(`messageIndex/${msgId}`, { chatId, senderId: currentUserId });
+          await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);
+          await firebase.put(`messageIndex/${msgId}`, { chatId, senderId: currentUserId });
         } catch (firebaseError: any) {
           console.error('[Firebase] Message write failed:', firebaseError);
           return jsonResponse({ error: firebaseError?.message || 'Firebase message write failed' }, 503);
@@ -2034,7 +2037,7 @@ export default {
                 }
               }
 
-              const unreadCount = 0;\n
+              const unreadCount = 0;
               userMessagesMap[cId] = newMsgs;
               changedChats.push({ ...chat, name: displayName, avatar: displayAvatar, members, unreadCount, pinned: false });
             }
