@@ -1114,7 +1114,7 @@ export default {
 
         let responseChats: any[] = [];
         if (env.DB) {
-          responseChats = await getD1ChatsForUser(env.DB, currentUserId, env);
+          responseChats = await getD1ChatsForUser(env.DB, currentUserId, env, true);
         } else {
           const userChats = Object.values(chatsDb).filter((c) => c.memberIds.includes(currentUserId));
           responseChats = userChats.map((c) => {
