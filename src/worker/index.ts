@@ -497,6 +497,22 @@ async function getFullUser(db: any, id: string, throwOnError = false): Promise<S
   return null;
 }
 
+async function getFirebaseUnreadMessages(
+  firebase: FirebaseRealtimeDatabase,
+  chatId: string,
+  userId: string
+): Promise<ServerMessage[]> {
+  // RTDB equality queries fetch only unread states, not the entire chat history.
+  const [sent, delivered] = await Promise.all([
+    firebase.getByFieldValue<Record<string, ServerMessage>>(`chats/${chatId}/messages`, "status", "sent"),
+    firebase.getByFieldValue<Record<string, ServerMessage>>(`chats/${chatId}/messages`, "status", "delivered"),
+  ]);
+  const combined = { ...(sent || {}), ...(delivered || {}) };
+  return Object.values(combined).filter(
+    (message) => message && message.chatId === chatId && message.senderId !== userId && message.status !== "read"
+  );
+}
+
 async function getD1ChatById(db: any, chatId: string): Promise<ServerChat | null> {
   if (!db) return null;
   try {
@@ -551,7 +567,7 @@ async function findExistingD1Chat(db: any, user1Id: string, user2Id: string, isS
   return null;
 }
 
-async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
+async function getD1ChatsForUser(db: any, userId: string, env: Env, includeUnread = false): Promise<any[]> {
   if (!db) return [];
   try {
     const memberRows: any = await db.prepare(
@@ -589,8 +605,17 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         }
       }
 
-      // Avoid D1 message-table scans for unread counts after Firebase cutover.
-      const unreadCount = 0;
+      // Count only Firebase messages whose status is still unread.
+      // This avoids downloading the full conversation for the Unread filter.
+      let unreadCount = 0;
+      if (includeUnread) {
+        try {
+          const firebase = getFirebaseDatabase(env);
+          unreadCount = (await getFirebaseUnreadMessages(firebase, cId, userId)).length;
+        } catch (error) {
+          console.warn("[Firebase] Unread count lookup failed for chat:", cId, error);
+        }
+      }
       responseChats.push({
         ...chat,
         name: displayName,
@@ -1089,7 +1114,7 @@ export default {
 
         let responseChats: any[] = [];
         if (env.DB) {
-          responseChats = await getD1ChatsForUser(env.DB, currentUserId);
+          responseChats = await getD1ChatsForUser(env.DB, currentUserId, env, true);
         } else {
           const userChats = Object.values(chatsDb).filter((c) => c.memberIds.includes(currentUserId));
           responseChats = userChats.map((c) => {
@@ -1215,7 +1240,7 @@ export default {
         }
         try {
           const db = getFirebaseDatabase(env);
-          const stored = await db.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const stored = await db.getLatest<Record<string, ServerMessage>>(`chats/${chatId}/messages`, 50, "isoDate");
           const messages = Object.values(stored || {})
             .filter((message) => message && message.chatId === chatId)
             .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
@@ -1439,9 +1464,10 @@ export default {
           const chat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
           if (!chat || !chat.memberIds.includes(decodedUser.id)) return jsonResponse({ error: 'Forbidden' }, 403);
           const firebase = getFirebaseDatabase(env);
-          const stored = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const stored = await firebase.getLatest<Record<string, ServerMessage>>(`chats/${chatId}/messages`, 50, "isoDate");
           const receipts = Object.values(stored || {}).filter((message) => message && message.senderId === decodedUser.id)
-            .slice(-50).map((message) => ({ messageId: message.id, status: message.status || 'sent' }));
+            .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
+            .map((message) => ({ messageId: message.id, status: message.status || 'sent' }));
           return jsonResponse({ chatId, receipts });
         } catch (error: any) {
           console.error('[Firebase] Receipt lookup failed:', error);
@@ -1463,13 +1489,11 @@ export default {
             return jsonResponse({ error: 'Forbidden' }, 403);
           }
           const firebase = getFirebaseDatabase(env);
-          const stored = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const unreadMessages = await getFirebaseUnreadMessages(firebase, chatId, currentUserId);
           const updates: Record<string, unknown> = {};
-          for (const [id, message] of Object.entries(stored || {})) {
-            if (message.senderId !== currentUserId && message.status !== 'read') {
-              updates[`chats/${chatId}/messages/${id}/status`] = 'read';
-              readMessageIds.push(id);
-            }
+          for (const message of unreadMessages) {
+            updates[`chats/${chatId}/messages/${message.id}/status`] = 'read';
+            readMessageIds.push(message.id);
           }
           if (Object.keys(updates).length) await firebase.patch('', updates);
         } catch (e) {
