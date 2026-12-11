@@ -150,20 +150,9 @@ export default function App() {
   const [chats, setChats] =
     useState<Chat[]>([]);
 
+  // Messages are loaded exclusively from Firebase; never hydrate legacy D1 cache.
   const [messagesMap, setMessagesMap] =
-    useState<Record<string, Message[]>>(() => {
-      try {
-        const cached = localStorage.getItem(
-          'aarvi_messages_cache'
-        );
-
-        if (cached) {
-          return JSON.parse(cached);
-        }
-      } catch {}
-
-      return {};
-    });
+    useState<Record<string, Message[]>>({});
 
   const [activeChatId, setActiveChatId] =
     useState<string | null>(null);
@@ -229,22 +218,12 @@ export default function App() {
     chatsRef.current = chats;
   }, [chats]);
 
-  /*
-   * Cache messages.
-   */
+  // Remove the old local cache that could contain legacy D1 message history.
   useEffect(() => {
-    if (
-      messagesMap &&
-      Object.keys(messagesMap).length > 0
-    ) {
-      try {
-        localStorage.setItem(
-          'aarvi_messages_cache',
-          JSON.stringify(messagesMap)
-        );
-      } catch {}
-    }
-  }, [messagesMap]);
+    try {
+      localStorage.removeItem('aarvi_messages_cache');
+    } catch {}
+  }, []);
 
   /*
    * Register service worker.
@@ -449,23 +428,30 @@ export default function App() {
 
       setChats(fetchedChats);
 
-      // The full sync already includes the latest persisted messages for
-      // each chat. Hydrate them directly instead of fetching every chat again.
-      const initialMessagesMap = initialSync?.messagesMap;
-      if (initialMessagesMap && typeof initialMessagesMap === 'object') {
-        for (const [chatId, rawMessages] of Object.entries(initialMessagesMap)) {
-          const messages = (rawMessages || []) as Message[];
-          seedHistoricMessageIds(messages.map((message) => message.id));
-          setMessagesMap((prev) => ({
-            ...prev,
-            [chatId]: mergeServerAndLocalMessages(
-              prev[chatId] || [],
-              messages,
-              deletedMessageIdsRef.current
-            )
-          }));
-        }
+      // Load each chat's latest 50 messages from Firebase only.
+      const firebaseSnapshots = await Promise.all(
+        fetchedChats.map(async (chat) => {
+          try {
+            const result: any = await apiFetchMessages(chat.id);
+            return {
+              chatId: chat.id,
+              messages: Array.isArray(result?.messages) ? result.messages as Message[] : [],
+            };
+          } catch {
+            return { chatId: chat.id, messages: [] as Message[] };
+          }
+        })
+      );
+      const firebaseMap: Record<string, Message[]> = {};
+      for (const snapshot of firebaseSnapshots) {
+        firebaseMap[snapshot.chatId] = snapshot.messages;
+        seedHistoricMessageIds(snapshot.messages.map((message) => message.id));
       }
+      setMessagesMap(firebaseMap);
+      setChats((prev) => (prev || []).map((chat) => {
+        const latest = firebaseMap[chat.id]?.[firebaseMap[chat.id].length - 1];
+        return latest ? { ...chat, lastMessage: latest } : chat;
+      }));
     };
 
     loadAccountData().catch(() => {});
@@ -1170,520 +1156,9 @@ export default function App() {
             );
           }
 
-          if (
-            syncRes.messagesMap
-          ) {
-            for (
-              const [
-                cId,
-                msgs
-              ] of Object.entries(
-                syncRes.messagesMap
-              )
-            ) {
-              const incomingMsgs =
-                msgs as Message[];
-
-              for (
-                const msg of
-                  incomingMsgs
-              ) {
-                if (
-                  msg.senderId !==
-                    currentUser.id &&
-                  !isMessageNotified(
-                    msg.id
-                  )
-                ) {
-                  const msgTime =
-                    new Date(
-                      msg.isoDate ||
-                      msg.timestamp
-                    ).getTime();
-
-                  if (
-                    msgTime >=
-                    sessionStartTimeRef.current -
-                      10000
-                  ) {
-                    const isViewingCurrentChat =
-                      activeChatIdRef.current ===
-                        cId &&
-                      document.visibilityState === 'visible';
-
-                    if (
-                      !isViewingCurrentChat &&
-                      appSettings.notifications !==
-                        false
-                    ) {
-                      const targetChat =
-                        (
-                          chatsRef.current ||
-                          []
-                        ).find(
-                          (
-                            chat
-                          ) =>
-                            chat.id ===
-                            cId
-                        );
-
-                      const otherMember =
-                        (
-                          targetChat?.members ||
-                          []
-                        ).find(
-                          (
-                            member
-                          ) =>
-                            member.id ===
-                            msg.senderId
-                        );
-
-                      const senderName =
-                        msg.senderName ||
-                        otherMember?.name ||
-                        targetChat?.name ||
-                        'AARVI User';
-
-                      const senderAvatar =
-                        msg.senderAvatar ||
-                        otherMember?.avatar ||
-                        targetChat?.avatar;
-
-                      const previewText =
-                        msg.text ||
-                        (
-                          msg.mediaType
-                            ? `[${msg.mediaType.toUpperCase()}]`
-                            : 'Sent a message'
-                        );
-
-                      showNativeNotification(
-                        `AARVI: ${senderName}`,
-                        {
-                          body:
-                            previewText,
-                          senderName,
-                          avatarUrl:
-                            senderAvatar,
-                          chatId:
-                            cId,
-                          messageId:
-                            msg.id
-                        }
-                      );
-                    }
-                  }
-                }
-              }
-            }
-
-            setMessagesMap(
-              (
-                prevMap
-              ) => {
-                const nextMap = {
-                  ...prevMap
-                };
-
-                let updated =
-                  false;
-
-                for (
-                  const [
-                    cId,
-                    msgs
-                  ] of Object.entries(
-                    syncRes.messagesMap
-                  )
-                ) {
-                  const merged =
-                    mergeServerAndLocalMessages(
-                      prevMap[cId] ||
-                        [],
-                      msgs as Message[],
-                      deletedMessageIdsRef.current
-                    );
-
-                  nextMap[cId] =
-                    merged;
-
-                  updated = true;
-                }
-
-                return updated
-                  ? nextMap
-                  : prevMap;
-              }
-            );
-          }
+          // Message history is never read from D1 sync; Firebase/SSE/Push are authoritative.
 
           if (
-            syncRes.timestamp
-          ) {
-            lastSyncTimestampRef.current =
-              syncRes.timestamp;
-          }
-
-        } catch {
-        } finally {
-          clearTimeout(syncSafetyTimer);
-          isSyncingRef.current = false;
-        }
-      };
-
-    /*
-     * Initial recovery sync.
-     */
-    pollSync();
-
-    /*
-     * Polling is now the fallback realtime mechanism (15s), since SSE
-     * broadcast via in-memory activeStreams only works when sender and
-     * recipient happen to land on the same Worker instance — which
-     * Cloudflare does not guarantee. Incremental /api/sync makes this
-     * cheap even at this frequency (usually 0 new rows per call).
-     */
-    const syncInterval =
-      setInterval(
-        pollSync,
-        30000
-      );
-
-    const handleVisibilityChange =
-      () => {
-        if (
-          document.visibilityState ===
-          'visible'
-        ) {
-          pollSync();
-        }
-      };
-
-    document.addEventListener(
-      'visibilitychange',
-      handleVisibilityChange
-    );
-
-    window.addEventListener(
-      'focus',
-      handleVisibilityChange
-    );
-
-    return () => {
-      clearInterval(
-        syncInterval
-      );
-
-      document.removeEventListener(
-        'visibilitychange',
-        handleVisibilityChange
-      );
-
-      window.removeEventListener(
-        'focus',
-        handleVisibilityChange
-      );
-    };
-  }, [
-    isLoggedIn,
-    currentUser?.id
-  ]);
-
-  /*
-   * Typing fallback for Cloudflare Worker instances.
-   * SSE is still the instant path; this short poll reads durable D1 state
-   * when sender and recipient land on different Worker instances.
-   */
-  useEffect(() => {
-    if (!isLoggedIn || !currentUser || !activeChatId) return;
-
-    let stopped = false;
-    const pollTyping = async () => {
-      if (document.visibilityState !== 'visible' || !document.visibilityState === 'visible') return;
-      const result = await apiGetTyping(activeChatId);
-      if (stopped) return;
-
-      const typing = result?.typing;
-      setChats((prev) => (prev || []).map((chat) =>
-        chat.id === activeChatId
-          ? {
-              ...chat,
-              isTyping: Boolean(typing),
-              typingUserName: typing?.userName || undefined,
-            }
-          : chat
-      ));
-    };
-
-    pollTyping();
-    // Typing is transient; reduce DB fallback reads and rely on SSE for instant updates.
-    // Typing is transient; poll D1 fallback less often to reduce read queries.
-    const timer = setInterval(pollTyping, 60000);
-
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [isLoggedIn, currentUser?.id, activeChatId]);
-
-  // Cross-instance presence refresh: SSE alone is isolate-local on Workers.
-  useEffect(() => {
-    if (!isLoggedIn || !currentUser) return;
-    let stopped = false;
-    const refreshPresence = async () => {
-      if (document.visibilityState !== 'visible') return;
-      const ids = Array.from(new Set((chats || []).flatMap((chat: any) => [
-        ...(chat.memberIds || []),
-        ...((chat.members || []).map((member: any) => member.id)),
-      ]).filter((id: string) => id && id !== currentUser.id)));
-      if (!ids.length) return;
-      const result = await apiFetchPresence(ids);
-      if (stopped || !Array.isArray(result?.presence)) return;
-      const byId = new Map(result.presence.map((item: any) => [item.userId, item]));
-      setChats((prev) => (prev || []).map((chat: any) => ({
-        ...chat,
-        members: (chat.members || []).map((member: any) => {
-          const fresh: any = byId.get(member.id);
-          return fresh ? { ...member, status: fresh.status, lastSeen: fresh.lastSeen || member.lastSeen } : member;
-        }),
-      })));
-    };
-    refreshPresence();
-    const timer = setInterval(refreshPresence, 12000);
-    const onVisible = () => { if (document.visibilityState === 'visible') refreshPresence(); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => { stopped = true; clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
-  }, [isLoggedIn, currentUser?.id, chats.length]);
-
-  // Cross-instance read receipts: poll only the currently open chat, never D1 message rows.
-  useEffect(() => {
-    if (!isLoggedIn || !currentUser || !activeChatId) return;
-    let stopped = false;
-    const refreshReceipts = async () => {
-      if (document.visibilityState !== 'visible') return;
-      const result = await apiFetchReadReceipts(activeChatId);
-      if (stopped || !Array.isArray(result?.receipts) || !result.receipts.length) return;
-      const statusById = new Map(result.receipts.map((item: any) => [item.messageId, item.status]));
-      setMessagesMap((prev) => ({
-        ...prev,
-        [activeChatId]: (prev[activeChatId] || []).map((message) => {
-          const status = statusById.get(message.id);
-          return status && status !== message.status ? { ...message, status } : message;
-        }),
-      }));
-    };
-    refreshReceipts();
-    const timer = setInterval(refreshReceipts, 5000);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [isLoggedIn, currentUser?.id, activeChatId]);
-
-  /*
-   * Presence heartbeat.
-   *
-   * Online/offline system remains active.
-   */
-  useEffect(() => {
-    if (!isLoggedIn || !currentUser) {
-      return;
-    }
-
-    apiSendPresence(
-      'online'
-    ).catch(() => {});
-
-    const interval =
-      setInterval(
-        () => {
-          apiSendPresence(
-            'online'
-          ).catch(() => {});
-        },
-        45000
-      );
-
-    const handleBeforeUnload =
-      () => {
-        try {
-          const blob =
-            new Blob(
-              [
-                JSON.stringify({
-                  status:
-                    'offline'
-                })
-              ],
-              {
-                type:
-                  'application/json'
-              }
-            );
-
-          navigator.sendBeacon(
-            '/api/presence',
-            blob
-          );
-        } catch {}
-      };
-
-    window.addEventListener(
-      'beforeunload',
-      handleBeforeUnload
-    );
-
-    window.addEventListener(
-      'pagehide',
-      handleBeforeUnload
-    );
-
-    return () => {
-      clearInterval(
-        interval
-      );
-
-      window.removeEventListener(
-        'beforeunload',
-        handleBeforeUnload
-      );
-
-      window.removeEventListener(
-        'pagehide',
-        handleBeforeUnload
-      );
-    };
-
-  }, [
-    isLoggedIn,
-    currentUser?.id
-  ]);
-
-  /*
-   * App settings.
-   */
-  const [
-    appSettings,
-    setAppSettings
-  ] = useState<AppSettings>(
-    () => {
-      try {
-        const saved =
-          localStorage.getItem(
-            'aarvi_app_settings'
-          );
-
-        if (saved) {
-          return JSON.parse(
-            saved
-          );
-        }
-      } catch {}
-
-      return {
-        theme:
-          'dark',
-        wallpaper:
-          'default',
-        fontSize:
-          'medium',
-        notifications:
-          true
-      };
-    }
-  );
-
-  const handleUpdateSettings =
-    (
-      newSet:
-        Partial<AppSettings>
-    ) => {
-      setAppSettings(
-        (prev) => {
-          const updated = {
-            ...prev,
-            ...newSet
-          };
-
-          localStorage.setItem(
-            'aarvi_app_settings',
-            JSON.stringify(
-              updated
-            )
-          );
-
-          return updated;
-        }
-      );
-    };
-
-  /*
-   * Chat selection.
-   */
-  const handleSelectChat =
-    (
-      chatId: string
-    ) => {
-      setActiveChatId(
-        chatId
-      );
-
-      if (
-        window.history.state
-          ?.chatId !==
-        chatId
-      ) {
-        window.history.pushState(
-          {
-            chatOpen:
-              true,
-            chatId
-          },
-          ''
-        );
-      }
-
-      setChats((prev) =>
-        (
-          prev || []
-        ).map((chat) =>
-          chat.id === chatId
-            ? {
-                ...chat,
-                unreadCount:
-                  0
-              }
-            : chat
-        )
-      );
-
-      // Mark incoming messages read immediately when the user opens the chat.
-      // This clears the badge and emits read receipts without waiting for a timer.
-      apiMarkRead(chatId).then((success) => {
-        if (!success) return;
-        setMessagesMap((prev) => ({
-          ...prev,
-          [chatId]: (prev[chatId] || []).map((message) =>
-            message.senderId !== currentUser?.id &&
-            message.status !== 'read'
-              ? { ...message, status: 'read' }
-              : message
-          )
-        }));
-        setChats((prev) =>
-          (prev || []).map((chat) =>
-            chat.id === chatId ? { ...chat, unreadCount: 0 } : chat
-          )
-        );
-      }).catch(() => {});
-
-      apiFetchMessages(
-        chatId
-      )
-        .then(
-          (
-            mRes
-          ) => {
-            if (
               mRes &&
               mRes.messages
             ) {
