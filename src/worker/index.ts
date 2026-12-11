@@ -212,25 +212,6 @@ async function ensureTables(db: any) {
         user_id TEXT NOT NULL,
         PRIMARY KEY (chat_id, user_id)
       );`),
-      db.prepare(`CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        client_msg_id TEXT,
-        chat_id TEXT NOT NULL,
-        sender_id TEXT NOT NULL,
-        sender_name TEXT NOT NULL,
-        text TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        iso_date TEXT NOT NULL,
-        status TEXT DEFAULT 'sent',
-        media_url TEXT,
-        media_type TEXT,
-        reply_to_id TEXT,
-        reply_to_text TEXT,
-        reactions_json TEXT,
-        is_encrypted INTEGER DEFAULT 1,
-        is_edited INTEGER DEFAULT 0,
-        updated_at TEXT
-      );`),
       db.prepare(`CREATE TABLE IF NOT EXISTS push_subscriptions (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -248,10 +229,6 @@ async function ensureTables(db: any) {
         PRIMARY KEY (chat_id, user_id)
       );`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_typing_chat_expires ON typing_status(chat_id, expires_at);`),
-      // --- Indexes added to fix D1 free-tier read-limit exhaustion ---
-      // Without these, every "WHERE chat_id = ?" query did a full table scan.
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_id_iso ON messages(chat_id, iso_date);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_status ON messages(chat_id, status);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`),
@@ -259,59 +236,8 @@ async function ensureTables(db: any) {
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_users_name_nocase ON users(name COLLATE NOCASE);`)
     ]);
 
-    // Existing D1 databases are not altered by CREATE TABLE IF NOT EXISTS.
-    // Add updated_at to older installations before any message write uses it.
-    try {
-      const columns: any = await db.prepare(`PRAGMA table_info(messages)`).all();
-      const hasUpdatedAt = (columns?.results || []).some(
-        (column: any) => column.name === 'updated_at'
-      );
-
-      if (!hasUpdatedAt) {
-        await db.prepare(
-          `ALTER TABLE messages ADD COLUMN updated_at TEXT`
-        ).run();
-      }
-
-      await db.prepare(
-        `CREATE INDEX IF NOT EXISTS idx_messages_chat_updated
-         ON messages(chat_id, updated_at)`
-      ).run();
-
-      // Claim this migration in D1 so it runs once across Worker isolates,
-      // rather than rescanning the entire messages table on every cold start.
-      await db.prepare(
-        `CREATE TABLE IF NOT EXISTS schema_migrations (
-          name TEXT PRIMARY KEY,
-          applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )`
-      ).run();
-
-      const migrationName = 'messages_updated_at_backfill_v1';
-      const claim: any = await db.prepare(
-        `INSERT OR IGNORE INTO schema_migrations (name) VALUES (?)`
-      ).bind(migrationName).run();
-
-      if (Number(claim?.meta?.changes || 0) > 0) {
-        try {
-          // One-time legacy backfill. Never run this on normal requests/cold starts.
-          await db.prepare(
-            `UPDATE messages
-             SET updated_at = COALESCE(updated_at, iso_date)
-             WHERE updated_at IS NULL`
-          ).run();
-        } catch (backfillError) {
-          // Allow a later request to retry if the one-time backfill fails.
-          await db.prepare(
-            `DELETE FROM schema_migrations WHERE name = ?`
-          ).bind(migrationName).run();
-          throw backfillError;
-        }
-      }
-    } catch (migrationError) {
-      console.error('Messages updated_at migration failed:', migrationError);
-      throw migrationError;
-    }
+    // Legacy D1 messages table is intentionally left untouched.
+    // No message history is read, written, migrated, or indexed in D1.
     tablesInitialized = true;
   } catch (err) {
     console.error('Failed to initialize D1 tables:', err);
