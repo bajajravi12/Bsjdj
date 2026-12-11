@@ -1097,12 +1097,22 @@ export default function App() {
                     )
                   );
 
+                const previousChatsById = new Map(
+                  (prevChats || []).map((chat) => [chat.id, chat])
+                );
+
                 const updated =
                   syncRes.chats.map(
                     (
                       chat: Chat
                     ) => ({
                       ...chat,
+                      // D1 sync intentionally contains chat metadata only.
+                      // Never erase a Firebase-hydrated preview when the
+                      // metadata snapshot has no lastMessage field.
+                      lastMessage:
+                        chat.lastMessage ||
+                        previousChatsById.get(chat.id)?.lastMessage,
                       isTyping:
                         typingMap.get(
                           chat.id
