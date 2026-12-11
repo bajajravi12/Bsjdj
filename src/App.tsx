@@ -30,8 +30,6 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
-  apiFetchPresence,
-  apiFetchReadReceipts,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
@@ -115,21 +113,17 @@ function mergeServerAndLocalMessages(
     }
   }
 
-  // Keep a rolling 50-message window across legacy D1 history and
-  // new Firebase messages. Older D1 rows remain stored but leave the UI.
-  return Array.from(messagesById.values())
-    .sort((a, b) => {
-      const aTime = new Date(
-        a.isoDate || a.timestamp
-      ).getTime();
+  return Array.from(messagesById.values()).sort((a, b) => {
+    const aTime = new Date(
+      a.isoDate || a.timestamp
+    ).getTime();
 
-      const bTime = new Date(
-        b.isoDate || b.timestamp
-      ).getTime();
+    const bTime = new Date(
+      b.isoDate || b.timestamp
+    ).getTime();
 
-      return aTime - bTime;
-    })
-    .slice(-50);
+    return aTime - bTime;
+  });
 }
 
 export default function App() {
@@ -150,7 +144,7 @@ export default function App() {
   const [chats, setChats] =
     useState<Chat[]>([]);
 
-  // Messages are loaded exclusively from Firebase; never hydrate legacy D1 cache.
+  // Message history is Firebase-only; never restore legacy D1 cache.
   const [messagesMap, setMessagesMap] =
     useState<Record<string, Message[]>>({});
 
@@ -218,11 +212,9 @@ export default function App() {
     chatsRef.current = chats;
   }, [chats]);
 
-  // Remove the old local cache that could contain legacy D1 message history.
+  // Clear cached history from previous D1-backed builds.
   useEffect(() => {
-    try {
-      localStorage.removeItem('aarvi_messages_cache');
-    } catch {}
+    try { localStorage.removeItem('aarvi_messages_cache'); } catch {}
   }, []);
 
   /*
@@ -231,47 +223,22 @@ export default function App() {
   useEffect(() => {
     registerServiceWorker();
 
-    const handleSwMessage = (
-      event: MessageEvent
-    ) => {
-      if (
-        event.data &&
-        event.data.type === 'OPEN_CHAT' &&
-        event.data.chatId
-      ) {
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OPEN_CHAT' && event.data.chatId) {
         handleSelectChatRef.current(event.data.chatId);
         return;
       }
-
-      // A Web Push event can arrive on a different Worker isolate than the
-      // app's SSE stream. Fetch Firebase immediately instead of waiting for
-      // the periodic D1 sync fallback.
-      if (
-        event.data &&
-        event.data.type === 'PUSH_MESSAGE_RECEIVED' &&
-        event.data.chatId
-      ) {
+      if (event.data?.type === 'PUSH_MESSAGE_RECEIVED' && event.data.chatId) {
         const chatId = String(event.data.chatId);
         apiFetchMessages(chatId).then((result: any) => {
-          if (!result || !Array.isArray(result.messages)) return;
+          if (!Array.isArray(result?.messages)) return;
           const incoming = result.messages as Message[];
-          if (incoming.length) {
-            seedHistoricMessageIds(incoming.map((message) => message.id));
-          }
           setMessagesMap((prev) => ({
             ...prev,
-            [chatId]: mergeServerAndLocalMessages(
-              prev[chatId] || [],
-              incoming,
-              deletedMessageIdsRef.current
-            )
+            [chatId]: mergeServerAndLocalMessages(prev[chatId] || [], incoming, deletedMessageIdsRef.current)
           }));
           const latest = incoming[incoming.length - 1];
-          if (latest) {
-            setChats((prev) => (prev || []).map((chat) =>
-              chat.id === chatId ? { ...chat, lastMessage: latest } : chat
-            ));
-          }
+          if (latest) setChats((prev) => (prev || []).map((chat) => chat.id === chatId ? { ...chat, lastMessage: latest } : chat));
         }).catch(() => {});
       }
     };
@@ -428,22 +395,17 @@ export default function App() {
 
       setChats(fetchedChats);
 
-      // Load each chat's latest 50 messages from Firebase only.
-      const firebaseSnapshots = await Promise.all(
-        fetchedChats.map(async (chat) => {
-          try {
-            const result: any = await apiFetchMessages(chat.id);
-            return {
-              chatId: chat.id,
-              messages: Array.isArray(result?.messages) ? result.messages as Message[] : [],
-            };
-          } catch {
-            return { chatId: chat.id, messages: [] as Message[] };
-          }
-        })
-      );
+      // Fetch the latest 50 messages for each chat from Firebase only.
+      const snapshots = await Promise.all(fetchedChats.map(async (chat) => {
+        try {
+          const result: any = await apiFetchMessages(chat.id);
+          return { chatId: chat.id, messages: Array.isArray(result?.messages) ? result.messages as Message[] : [] };
+        } catch {
+          return { chatId: chat.id, messages: [] as Message[] };
+        }
+      }));
       const firebaseMap: Record<string, Message[]> = {};
-      for (const snapshot of firebaseSnapshots) {
+      for (const snapshot of snapshots) {
         firebaseMap[snapshot.chatId] = snapshot.messages;
         seedHistoricMessageIds(snapshot.messages.map((message) => message.id));
       }
@@ -1156,9 +1118,322 @@ export default function App() {
             );
           }
 
-          // Message history is never read from D1 sync; Firebase/SSE/Push are authoritative.
+          // Message content is never loaded from D1 sync; Firebase/SSE/Push are authoritative.
 
           if (
+            syncRes.timestamp
+          ) {
+            lastSyncTimestampRef.current =
+              syncRes.timestamp;
+          }
+
+        } catch {
+        } finally {
+          clearTimeout(syncSafetyTimer);
+          isSyncingRef.current = false;
+        }
+      };
+
+    /*
+     * Initial recovery sync.
+     */
+    pollSync();
+
+    /*
+     * Polling is now the fallback realtime mechanism (15s), since SSE
+     * broadcast via in-memory activeStreams only works when sender and
+     * recipient happen to land on the same Worker instance — which
+     * Cloudflare does not guarantee. Incremental /api/sync makes this
+     * cheap even at this frequency (usually 0 new rows per call).
+     */
+    const syncInterval =
+      setInterval(
+        pollSync,
+        30000
+      );
+
+    const handleVisibilityChange =
+      () => {
+        if (
+          document.visibilityState ===
+          'visible'
+        ) {
+          pollSync();
+        }
+      };
+
+    document.addEventListener(
+      'visibilitychange',
+      handleVisibilityChange
+    );
+
+    window.addEventListener(
+      'focus',
+      handleVisibilityChange
+    );
+
+    return () => {
+      clearInterval(
+        syncInterval
+      );
+
+      document.removeEventListener(
+        'visibilitychange',
+        handleVisibilityChange
+      );
+
+      window.removeEventListener(
+        'focus',
+        handleVisibilityChange
+      );
+    };
+  }, [
+    isLoggedIn,
+    currentUser?.id
+  ]);
+
+  /*
+   * Typing fallback for Cloudflare Worker instances.
+   * SSE is still the instant path; this short poll reads durable D1 state
+   * when sender and recipient land on different Worker instances.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser || !activeChatId) return;
+
+    let stopped = false;
+    const pollTyping = async () => {
+      if (document.visibilityState !== 'visible' || !document.visibilityState === 'visible') return;
+      const result = await apiGetTyping(activeChatId);
+      if (stopped) return;
+
+      const typing = result?.typing;
+      setChats((prev) => (prev || []).map((chat) =>
+        chat.id === activeChatId
+          ? {
+              ...chat,
+              isTyping: Boolean(typing),
+              typingUserName: typing?.userName || undefined,
+            }
+          : chat
+      ));
+    };
+
+    pollTyping();
+    // Typing is transient; reduce DB fallback reads and rely on SSE for instant updates.
+    // Typing is transient; poll D1 fallback less often to reduce read queries.
+    const timer = setInterval(pollTyping, 60000);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [isLoggedIn, currentUser?.id, activeChatId]);
+
+  /*
+   * Presence heartbeat.
+   *
+   * Online/offline system remains active.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser) {
+      return;
+    }
+
+    apiSendPresence(
+      'online'
+    ).catch(() => {});
+
+    const interval =
+      setInterval(
+        () => {
+          apiSendPresence(
+            'online'
+          ).catch(() => {});
+        },
+        45000
+      );
+
+    const handleBeforeUnload =
+      () => {
+        try {
+          const blob =
+            new Blob(
+              [
+                JSON.stringify({
+                  status:
+                    'offline'
+                })
+              ],
+              {
+                type:
+                  'application/json'
+              }
+            );
+
+          navigator.sendBeacon(
+            '/api/presence',
+            blob
+          );
+        } catch {}
+      };
+
+    window.addEventListener(
+      'beforeunload',
+      handleBeforeUnload
+    );
+
+    window.addEventListener(
+      'pagehide',
+      handleBeforeUnload
+    );
+
+    return () => {
+      clearInterval(
+        interval
+      );
+
+      window.removeEventListener(
+        'beforeunload',
+        handleBeforeUnload
+      );
+
+      window.removeEventListener(
+        'pagehide',
+        handleBeforeUnload
+      );
+    };
+
+  }, [
+    isLoggedIn,
+    currentUser?.id
+  ]);
+
+  /*
+   * App settings.
+   */
+  const [
+    appSettings,
+    setAppSettings
+  ] = useState<AppSettings>(
+    () => {
+      try {
+        const saved =
+          localStorage.getItem(
+            'aarvi_app_settings'
+          );
+
+        if (saved) {
+          return JSON.parse(
+            saved
+          );
+        }
+      } catch {}
+
+      return {
+        theme:
+          'dark',
+        wallpaper:
+          'default',
+        fontSize:
+          'medium',
+        notifications:
+          true
+      };
+    }
+  );
+
+  const handleUpdateSettings =
+    (
+      newSet:
+        Partial<AppSettings>
+    ) => {
+      setAppSettings(
+        (prev) => {
+          const updated = {
+            ...prev,
+            ...newSet
+          };
+
+          localStorage.setItem(
+            'aarvi_app_settings',
+            JSON.stringify(
+              updated
+            )
+          );
+
+          return updated;
+        }
+      );
+    };
+
+  /*
+   * Chat selection.
+   */
+  const handleSelectChat =
+    (
+      chatId: string
+    ) => {
+      setActiveChatId(
+        chatId
+      );
+
+      if (
+        window.history.state
+          ?.chatId !==
+        chatId
+      ) {
+        window.history.pushState(
+          {
+            chatOpen:
+              true,
+            chatId
+          },
+          ''
+        );
+      }
+
+      setChats((prev) =>
+        (
+          prev || []
+        ).map((chat) =>
+          chat.id === chatId
+            ? {
+                ...chat,
+                unreadCount:
+                  0
+              }
+            : chat
+        )
+      );
+
+      // Mark incoming messages read immediately when the user opens the chat.
+      // This clears the badge and emits read receipts without waiting for a timer.
+      apiMarkRead(chatId).then((success) => {
+        if (!success) return;
+        setMessagesMap((prev) => ({
+          ...prev,
+          [chatId]: (prev[chatId] || []).map((message) =>
+            message.senderId !== currentUser?.id &&
+            message.status !== 'read'
+              ? { ...message, status: 'read' }
+              : message
+          )
+        }));
+        setChats((prev) =>
+          (prev || []).map((chat) =>
+            chat.id === chatId ? { ...chat, unreadCount: 0 } : chat
+          )
+        );
+      }).catch(() => {});
+
+      apiFetchMessages(
+        chatId
+      )
+        .then(
+          (
+            mRes
+          ) => {
+            if (
               mRes &&
               mRes.messages
             ) {
