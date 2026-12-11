@@ -1240,12 +1240,60 @@ export default {
         }
         try {
           const db = getFirebaseDatabase(env);
-          const stored = await db.getLatest<Record<string, ServerMessage>>(`chats/${chatId}/messages`, 50, "isoDate");
-          const messages = Object.values(stored || {})
+          let stored: Record<string, ServerMessage> | null = null;
+          let usedCompatibilityFallback = false;
+
+          // Fast path: indexed query downloads only the newest 50 messages.
+          try {
+            stored = await db.getLatest<Record<string, ServerMessage>>(
+              `chats/${chatId}/messages`, 50, "isoDate"
+            );
+          } catch (queryError) {
+            // Older RTDB rules/data may not yet have the isoDate index.
+            // Keep existing conversations readable while rules are corrected.
+            console.warn('[Firebase] Latest-message query failed; using compatibility read:', queryError);
+            usedCompatibilityFallback = true;
+          }
+
+          let messages = Object.values(stored || {})
             .filter((message) => message && message.chatId === chatId)
             .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
             .slice(-50);
-          return jsonResponse({ chatId, messages, source: 'firebase' });
+
+          // Legacy messages may have timestamp but no isoDate. The indexed query
+          // cannot reliably include those records, so fallback only when empty.
+          if (messages.length === 0 && !usedCompatibilityFallback) {
+            const legacyStored = await db.get<Record<string, ServerMessage>>(
+              `chats/${chatId}/messages`
+            );
+            const legacyMessages = Object.values(legacyStored || {})
+              .filter((message) => message && message.chatId === chatId)
+              .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
+              .slice(-50);
+            if (legacyMessages.length > 0) {
+              messages = legacyMessages;
+              usedCompatibilityFallback = true;
+            }
+          }
+
+          if (usedCompatibilityFallback) {
+            const legacyStored = stored === null
+              ? await db.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`)
+              : null;
+            if (legacyStored) {
+              messages = Object.values(legacyStored)
+                .filter((message) => message && message.chatId === chatId)
+                .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
+                .slice(-50);
+            }
+          }
+
+          return jsonResponse({
+            chatId,
+            messages,
+            source: 'firebase',
+            compatibilityFallback: usedCompatibilityFallback
+          });
         } catch (error: any) {
           console.error('[Firebase] Message fetch failed:', error);
           return jsonResponse({ error: error?.message || 'Firebase message fetch failed' }, 503);
