@@ -144,20 +144,9 @@ export default function App() {
   const [chats, setChats] =
     useState<Chat[]>([]);
 
+  // Message history is Firebase-only; never restore legacy D1 cache.
   const [messagesMap, setMessagesMap] =
-    useState<Record<string, Message[]>>(() => {
-      try {
-        const cached = localStorage.getItem(
-          'aarvi_messages_cache'
-        );
-
-        if (cached) {
-          return JSON.parse(cached);
-        }
-      } catch {}
-
-      return {};
-    });
+    useState<Record<string, Message[]>>({});
 
   const [activeChatId, setActiveChatId] =
     useState<string | null>(null);
@@ -223,22 +212,10 @@ export default function App() {
     chatsRef.current = chats;
   }, [chats]);
 
-  /*
-   * Cache messages.
-   */
+  // Clear cached history from previous D1-backed builds.
   useEffect(() => {
-    if (
-      messagesMap &&
-      Object.keys(messagesMap).length > 0
-    ) {
-      try {
-        localStorage.setItem(
-          'aarvi_messages_cache',
-          JSON.stringify(messagesMap)
-        );
-      } catch {}
-    }
-  }, [messagesMap]);
+    try { localStorage.removeItem('aarvi_messages_cache'); } catch {}
+  }, []);
 
   /*
    * Register service worker.
@@ -246,17 +223,23 @@ export default function App() {
   useEffect(() => {
     registerServiceWorker();
 
-    const handleSwMessage = (
-      event: MessageEvent
-    ) => {
-      if (
-        event.data &&
-        event.data.type === 'OPEN_CHAT' &&
-        event.data.chatId
-      ) {
-        handleSelectChatRef.current(
-          event.data.chatId
-        );
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OPEN_CHAT' && event.data.chatId) {
+        handleSelectChatRef.current(event.data.chatId);
+        return;
+      }
+      if (event.data?.type === 'PUSH_MESSAGE_RECEIVED' && event.data.chatId) {
+        const chatId = String(event.data.chatId);
+        apiFetchMessages(chatId).then((result: any) => {
+          if (!Array.isArray(result?.messages)) return;
+          const incoming = result.messages as Message[];
+          setMessagesMap((prev) => ({
+            ...prev,
+            [chatId]: mergeServerAndLocalMessages(prev[chatId] || [], incoming, deletedMessageIdsRef.current)
+          }));
+          const latest = incoming[incoming.length - 1];
+          if (latest) setChats((prev) => (prev || []).map((chat) => chat.id === chatId ? { ...chat, lastMessage: latest } : chat));
+        }).catch(() => {});
       }
     };
 
@@ -412,23 +395,25 @@ export default function App() {
 
       setChats(fetchedChats);
 
-      // The full sync already includes the latest persisted messages for
-      // each chat. Hydrate them directly instead of fetching every chat again.
-      const initialMessagesMap = initialSync?.messagesMap;
-      if (initialMessagesMap && typeof initialMessagesMap === 'object') {
-        for (const [chatId, rawMessages] of Object.entries(initialMessagesMap)) {
-          const messages = (rawMessages || []) as Message[];
-          seedHistoricMessageIds(messages.map((message) => message.id));
-          setMessagesMap((prev) => ({
-            ...prev,
-            [chatId]: mergeServerAndLocalMessages(
-              prev[chatId] || [],
-              messages,
-              deletedMessageIdsRef.current
-            )
-          }));
+      // Fetch the latest 50 messages for each chat from Firebase only.
+      const snapshots = await Promise.all(fetchedChats.map(async (chat) => {
+        try {
+          const result: any = await apiFetchMessages(chat.id);
+          return { chatId: chat.id, messages: Array.isArray(result?.messages) ? result.messages as Message[] : [] };
+        } catch {
+          return { chatId: chat.id, messages: [] as Message[] };
         }
+      }));
+      const firebaseMap: Record<string, Message[]> = {};
+      for (const snapshot of snapshots) {
+        firebaseMap[snapshot.chatId] = snapshot.messages;
+        seedHistoricMessageIds(snapshot.messages.map((message) => message.id));
       }
+      setMessagesMap(firebaseMap);
+      setChats((prev) => (prev || []).map((chat) => {
+        const latest = firebaseMap[chat.id]?.[firebaseMap[chat.id].length - 1];
+        return latest ? { ...chat, lastMessage: latest } : chat;
+      }));
     };
 
     loadAccountData().catch(() => {});
@@ -1133,154 +1118,7 @@ export default function App() {
             );
           }
 
-          if (
-            syncRes.messagesMap
-          ) {
-            for (
-              const [
-                cId,
-                msgs
-              ] of Object.entries(
-                syncRes.messagesMap
-              )
-            ) {
-              const incomingMsgs =
-                msgs as Message[];
-
-              for (
-                const msg of
-                  incomingMsgs
-              ) {
-                if (
-                  msg.senderId !==
-                    currentUser.id &&
-                  !isMessageNotified(
-                    msg.id
-                  )
-                ) {
-                  const msgTime =
-                    new Date(
-                      msg.isoDate ||
-                      msg.timestamp
-                    ).getTime();
-
-                  if (
-                    msgTime >=
-                    sessionStartTimeRef.current -
-                      10000
-                  ) {
-                    const isViewingCurrentChat =
-                      activeChatIdRef.current ===
-                        cId &&
-                      document.visibilityState === 'visible';
-
-                    if (
-                      !isViewingCurrentChat &&
-                      appSettings.notifications !==
-                        false
-                    ) {
-                      const targetChat =
-                        (
-                          chatsRef.current ||
-                          []
-                        ).find(
-                          (
-                            chat
-                          ) =>
-                            chat.id ===
-                            cId
-                        );
-
-                      const otherMember =
-                        (
-                          targetChat?.members ||
-                          []
-                        ).find(
-                          (
-                            member
-                          ) =>
-                            member.id ===
-                            msg.senderId
-                        );
-
-                      const senderName =
-                        msg.senderName ||
-                        otherMember?.name ||
-                        targetChat?.name ||
-                        'AARVI User';
-
-                      const senderAvatar =
-                        msg.senderAvatar ||
-                        otherMember?.avatar ||
-                        targetChat?.avatar;
-
-                      const previewText =
-                        msg.text ||
-                        (
-                          msg.mediaType
-                            ? `[${msg.mediaType.toUpperCase()}]`
-                            : 'Sent a message'
-                        );
-
-                      showNativeNotification(
-                        `AARVI: ${senderName}`,
-                        {
-                          body:
-                            previewText,
-                          senderName,
-                          avatarUrl:
-                            senderAvatar,
-                          chatId:
-                            cId,
-                          messageId:
-                            msg.id
-                        }
-                      );
-                    }
-                  }
-                }
-              }
-            }
-
-            setMessagesMap(
-              (
-                prevMap
-              ) => {
-                const nextMap = {
-                  ...prevMap
-                };
-
-                let updated =
-                  false;
-
-                for (
-                  const [
-                    cId,
-                    msgs
-                  ] of Object.entries(
-                    syncRes.messagesMap
-                  )
-                ) {
-                  const merged =
-                    mergeServerAndLocalMessages(
-                      prevMap[cId] ||
-                        [],
-                      msgs as Message[],
-                      deletedMessageIdsRef.current
-                    );
-
-                  nextMap[cId] =
-                    merged;
-
-                  updated = true;
-                }
-
-                return updated
-                  ? nextMap
-                  : prevMap;
-              }
-            );
-          }
+          // Message content is never loaded from D1 sync; Firebase/SSE/Push are authoritative.
 
           if (
             syncRes.timestamp

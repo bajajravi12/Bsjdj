@@ -135,26 +135,44 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 
-// Handle push event if backend sends Web Push payloads
+// Handle push events. Forward them to open app windows immediately so the
+// foreground UI can fetch the committed Firebase message without waiting for
+// the cross-isolate sync interval. Show a system notification only when no
+// visible AARVI window is available.
 self.addEventListener('push', (event) => {
   if (!event.data) return;
-  try {
-    const data = event.data.json();
-    const title = data.title || 'AARVI Messenger';
-    const options = {
-      body: data.body || 'New encrypted message received',
-      icon: data.icon || '/icon-192.png',
-      badge: '/icon-192.png',
-      tag: data.tag || (data.messageId ? `aarvi-msg-${data.messageId}` : (data.chatId ? `aarvi-chat-${data.chatId}` : 'aarvi-msg')),
-      renotify: true,
-      data: {
-        chatId: data.chatId,
-        messageId: data.messageId,
-      },
-      vibrate: [100, 50, 100],
-    };
-    event.waitUntil(self.registration.showNotification(title, options));
-  } catch (e) {
-    console.error('[SW] Push payload parse error:', e);
-  }
+  event.waitUntil((async () => {
+    try {
+      const data = event.data.json();
+      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const visibleWindows = windows.filter((client) => client.visibilityState === 'visible');
+
+      for (const client of windows) {
+        client.postMessage({
+          type: 'PUSH_MESSAGE_RECEIVED',
+          chatId: data.chatId,
+          messageId: data.messageId,
+        });
+      }
+
+      if (visibleWindows.length > 0) return;
+
+      const title = data.title || 'AARVI Messenger';
+      const options = {
+        body: data.body || 'New encrypted message received',
+        icon: data.icon || '/icon-192.png',
+        badge: '/icon-192.png',
+        tag: data.tag || (data.messageId ? `aarvi-msg-${data.messageId}` : (data.chatId ? `aarvi-chat-${data.chatId}` : 'aarvi-msg')),
+        renotify: true,
+        data: {
+          chatId: data.chatId,
+          messageId: data.messageId,
+        },
+        vibrate: [100, 50, 100],
+      };
+      await self.registration.showNotification(title, options);
+    } catch (e) {
+      console.error('[SW] Push payload parse error:', e);
+    }
+  })());
 });

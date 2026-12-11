@@ -690,6 +690,21 @@ export const apiFetchPresence = async (
   }
 };
 
+export const apiFetchReadReceipts = async (chatId: string) => {
+  const token = getAuthToken();
+  if (!token) return { receipts: [] };
+  try {
+    const res = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/receipts`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (!res.ok) return { receipts: [] };
+    return await parseResponseJson(res);
+  } catch {
+    return { receipts: [] };
+  }
+};
+
 // ======================================================
 // FULL SYNC
 // ======================================================
