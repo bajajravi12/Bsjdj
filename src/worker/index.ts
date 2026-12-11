@@ -567,7 +567,7 @@ async function findExistingD1Chat(db: any, user1Id: string, user2Id: string, isS
   return null;
 }
 
-async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
+async function getD1ChatsForUser(db: any, userId: string, env: Env): Promise<any[]> {
   if (!db) return [];
   try {
     const memberRows: any = await db.prepare(
@@ -609,7 +609,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
       // This avoids downloading the full conversation for the Unread filter.
       let unreadCount = 0;
       try {
-        const firebase = getFirebaseDatabase({} as Env);
+        const firebase = getFirebaseDatabase(env);
         unreadCount = (await getFirebaseUnreadMessages(firebase, cId, userId)).length;
       } catch (error) {
         console.warn("[Firebase] Unread count lookup failed for chat:", cId, error);
@@ -1112,7 +1112,7 @@ export default {
 
         let responseChats: any[] = [];
         if (env.DB) {
-          responseChats = await getD1ChatsForUser(env.DB, currentUserId);
+          responseChats = await getD1ChatsForUser(env.DB, currentUserId, env);
         } else {
           const userChats = Object.values(chatsDb).filter((c) => c.memberIds.includes(currentUserId));
           responseChats = userChats.map((c) => {
