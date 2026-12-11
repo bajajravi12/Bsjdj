@@ -1673,7 +1673,7 @@ export default {
 
         try {
           const firebase = getFirebaseDatabase(env);
-          await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);
+          await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);\n          await firebase.put(`messageIndex/${msgId}`, { chatId, senderId: currentUserId });
         } catch (firebaseError: any) {
           console.error('[Firebase] Message write failed:', firebaseError);
           return jsonResponse({ error: firebaseError?.message || 'Firebase message write failed' }, 503);
@@ -1713,22 +1713,19 @@ export default {
           return jsonResponse({ error: 'messageId and text are required' }, 400);
         }
 
-        if (env.DB) {
-          try {
-            const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
-            if (!msgRow) return jsonResponse({ error: 'Message not found' }, 404);
-            if (msgRow.sender_id !== decodedUser.id) {
-              return jsonResponse({ error: 'Cannot edit message from another user' }, 403);
-            }
-            await env.DB.prepare('UPDATE messages SET text = ?, is_edited = 1, updated_at = ? WHERE id = ?').bind(text, new Date().toISOString(), messageId).run();
-            broadcastEvent('message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true });
-            return jsonResponse({ success: true, messageId, text });
-          } catch (e: any) {
-            return jsonResponse({ error: e?.message || 'Edit failed' }, 500);
-          }
+        try {
+          const firebase = getFirebaseDatabase(env);
+          const index = await firebase.get<{ chatId: string; senderId: string }>(`messageIndex/${messageId}`);
+          if (!index) return jsonResponse({ error: 'Message not found' }, 404);
+          if (index.senderId !== decodedUser.id) return jsonResponse({ error: 'Cannot edit message from another user' }, 403);
+          const current = await firebase.get<ServerMessage>(`chats/${index.chatId}/messages/${messageId}`);
+          if (!current) return jsonResponse({ error: 'Message not found' }, 404);
+          await firebase.patch(`chats/${index.chatId}/messages/${messageId}`, { text, isEdited: true });
+          broadcastEvent('message:edit', { chatId: index.chatId, messageId, text, isEdited: true });
+          return jsonResponse({ success: true, messageId, text });
+        } catch (e: any) {
+          return jsonResponse({ error: e?.message || 'Edit failed' }, 503);
         }
-
-        return jsonResponse({ success: true });
       }
 
       // 11. Delete Message (/api/messages/:id/delete or /api/messages/delete)
@@ -1742,18 +1739,19 @@ export default {
           return jsonResponse({ error: 'messageId is required' }, 400);
         }
 
-        if (env.DB) {
-          try {
-            const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
-            if (msgRow && deleteForEveryone) {
-              await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(messageId).run();
-              broadcastEvent('message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true });
-            }
-          } catch (e: any) {
-            return jsonResponse({ error: e?.message || 'Delete failed' }, 500);
+        try {
+          const firebase = getFirebaseDatabase(env);
+          const index = await firebase.get<{ chatId: string; senderId: string }>(`messageIndex/${messageId}`);
+          if (index && deleteForEveryone) {
+            const chat = env.DB ? await getD1ChatById(env.DB, index.chatId) : chatsDb[index.chatId];
+            if (!chat || !chat.memberIds.includes(decodedUser.id)) return jsonResponse({ error: 'Forbidden' }, 403);
+            await firebase.delete(`chats/${index.chatId}/messages/${messageId}`);
+            await firebase.delete(`messageIndex/${messageId}`);
+            broadcastEvent('message:delete', { chatId: index.chatId, messageId, deleteForEveryone: true });
           }
+        } catch (e: any) {
+          return jsonResponse({ error: e?.message || 'Delete failed' }, 503);
         }
-
         return jsonResponse({ success: true, messageId, deleteForEveryone: Boolean(deleteForEveryone) });
       }
 
@@ -1768,37 +1766,32 @@ export default {
           return jsonResponse({ error: 'messageId and emoji are required' }, 400);
         }
 
-        if (env.DB) {
-          try {
-            const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
-            if (!msgRow) return jsonResponse({ error: 'Message not found' }, 404);
-
-            let reactions: ServerReaction[] = msgRow.reactions_json ? JSON.parse(msgRow.reactions_json) : [];
-            let rObj = reactions.find((r) => r.emoji === emoji);
-            if (rObj) {
-              if (rObj.users.includes(decodedUser.id)) {
-                rObj.users = rObj.users.filter((u) => u !== decodedUser.id);
-              } else {
-                rObj.users.push(decodedUser.id);
-              }
-              rObj.count = rObj.users.length;
-            } else {
-              rObj = { emoji, count: 1, users: [decodedUser.id] };
-              reactions.push(rObj);
-            }
-            reactions = reactions.filter((r) => r.count > 0);
-
-            await env.DB.prepare('UPDATE messages SET reactions_json = ?, updated_at = ? WHERE id = ?')
-              .bind(JSON.stringify(reactions), new Date().toISOString(), messageId).run();
-
-            broadcastEvent('message:react', { chatId: msgRow.chat_id, messageId, reactions });
-            return jsonResponse({ success: true, reactions });
-          } catch (e: any) {
-            return jsonResponse({ error: e?.message || 'Reaction failed' }, 500);
+        try {
+          const firebase = getFirebaseDatabase(env);
+          const index = await firebase.get<{ chatId: string; senderId: string }>(`messageIndex/${messageId}`);
+          if (!index) return jsonResponse({ error: 'Message not found' }, 404);
+          const chat = env.DB ? await getD1ChatById(env.DB, index.chatId) : chatsDb[index.chatId];
+          if (!chat || !chat.memberIds.includes(decodedUser.id)) return jsonResponse({ error: 'Forbidden' }, 403);
+          const msg = await firebase.get<ServerMessage>(`chats/${index.chatId}/messages/${messageId}`);
+          if (!msg) return jsonResponse({ error: 'Message not found' }, 404);
+          const reactions: ServerReaction[] = Array.isArray(msg.reactions) ? msg.reactions : [];
+          let reaction = reactions.find((item) => item.emoji === emoji);
+          if (reaction) {
+            reaction.users = reaction.users.includes(decodedUser.id)
+              ? reaction.users.filter((id) => id !== decodedUser.id)
+              : [...reaction.users, decodedUser.id];
+            reaction.count = reaction.users.length;
+          } else {
+            reaction = { emoji, count: 1, users: [decodedUser.id] };
+            reactions.push(reaction);
           }
+          const cleaned = reactions.filter((item) => item.count > 0);
+          await firebase.patch(`chats/${index.chatId}/messages/${messageId}`, { reactions: cleaned });
+          broadcastEvent('message:react', { chatId: index.chatId, messageId, reactions: cleaned });
+          return jsonResponse({ success: true, reactions: cleaned });
+        } catch (e: any) {
+          return jsonResponse({ error: e?.message || 'Reaction failed' }, 503);
         }
-
-        return jsonResponse({ success: true, reactions: [] });
       }
 
       // 13. Pin Message
