@@ -34,6 +34,7 @@ import {
   subscribeRealtimeEvents,
   apiSync,
   apiMarkRead,
+  apiFetchReadReceipts,
   clearAuthToken,
   getAuthToken
 } from './services/api';
@@ -481,16 +482,9 @@ export default function App() {
 
                   unreadCount:
                     isCurrentActive ||
-                    message.senderId ===
-                      currentUser.id
-                      ? (
-                          chat.unreadCount ||
-                          0
-                        )
-                      : (
-                          chat.unreadCount ||
-                          0
-                        ) + 1
+                    message.senderId === currentUser.id
+                      ? (chat.unreadCount || 0)
+                      : (chat.unreadCount || 0) + 1
                 };
               })
             );
@@ -1200,6 +1194,72 @@ export default function App() {
     isLoggedIn,
     currentUser?.id
   ]);
+
+  /*
+   * Read-receipt reconciliation for the active conversation.
+   * SSE is best-effort across Cloudflare isolates, so fetch the authoritative
+   * Firebase receipt snapshot while this chat is visible. Only the active chat
+   * is polled, and only the latest 50 messages are returned by the API.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.id || !activeChatId) return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const refreshReadReceipts = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || inFlight) return;
+      inFlight = true;
+      try {
+        const result = await apiFetchReadReceipts(activeChatId);
+        if (cancelled || !Array.isArray(result?.receipts)) return;
+
+        const receiptByMessageId = new Map<string, string>(
+          result.receipts.map((receipt: { messageId: string; status: string }) => [
+            receipt.messageId,
+            receipt.status
+          ] as [string, string])
+        );
+
+        if (receiptByMessageId.size === 0) return;
+
+        setMessagesMap((previous) => ({
+          ...previous,
+          [activeChatId]: (previous[activeChatId] || []).map((message) => {
+            if (message.senderId !== currentUser.id) return message;
+            const receiptStatus = receiptByMessageId.get(message.id) as
+              | 'sent'
+              | 'delivered'
+              | 'read'
+              | undefined;
+            if (!receiptStatus) return message;
+
+            const rank = { sending: 0, sent: 1, delivered: 2, read: 3 };
+            if (rank[receiptStatus] <= rank[message.status]) return message;
+            return { ...message, status: receiptStatus };
+          })
+        }));
+      } catch {
+        // Keep the last known receipt state; the next visible poll retries.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    refreshReadReceipts();
+    const interval = setInterval(refreshReadReceipts, 10000);
+    const handleResume = () => refreshReadReceipts();
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [isLoggedIn, currentUser?.id, activeChatId]);
 
   /*
    * Typing fallback for Cloudflare Worker instances.
