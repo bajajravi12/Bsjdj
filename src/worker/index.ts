@@ -607,33 +607,7 @@ async function getD1ChatById(db: any, chatId: string): Promise<ServerChat | null
     ).bind(chatId).all();
     const memberIds = (members?.results || []).map((m: any) => m.user_id);
 
-    const lastMsgRow: any = await db.prepare(
-      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 1'
-    ).bind(chatId).first();
-
-    let lastMsg: ServerMessage | undefined = undefined;
-    if (lastMsgRow) {
-      lastMsg = {
-        id: lastMsgRow.id,
-        clientMsgId: lastMsgRow.client_msg_id,
-        chatId: lastMsgRow.chat_id,
-        senderId: lastMsgRow.sender_id,
-        senderName: lastMsgRow.sender_name,
-        text: lastMsgRow.text,
-        timestamp: lastMsgRow.timestamp,
-        isoDate: lastMsgRow.iso_date,
-        status: lastMsgRow.status || 'sent',
-        mediaUrl: lastMsgRow.media_url,
-        mediaType: lastMsgRow.media_type,
-        replyToId: lastMsgRow.reply_to_id,
-        replyToText: lastMsgRow.reply_to_text,
-        reactions: parseReactionsJson(lastMsgRow.reactions_json),
-        isEncrypted: Boolean(lastMsgRow.is_encrypted),
-        isEdited: Boolean(lastMsgRow.is_edited),
-      };
-    }
-
-    const chatObj: ServerChat = {
+    // Message previews are hydrated from the client cache / Firebase, not D1.\n    const lastMsg: ServerMessage | undefined = undefined;\n\n    const chatObj: ServerChat = {
       id: cRow.id,
       name: cRow.name,
       avatar: cRow.avatar || '',
@@ -712,14 +686,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         }
       }
 
-      let unreadCount = 0;
-      try {
-        const unreadRow: any = await db.prepare(
-          `SELECT COUNT(*) as cnt FROM messages WHERE chat_id = ? AND sender_id != ? AND status IN ('sent', 'delivered', 'sending')`
-        ).bind(cId, userId).first();
-        if (unreadRow) unreadCount = Number(unreadRow.cnt || 0);
-      } catch {}
-
+      // Avoid D1 message-table scans for unread counts after Firebase cutover.\n      const unreadCount = 0;\n
       responseChats.push({
         ...chat,
         name: displayName,
@@ -743,7 +710,7 @@ async function getD1MessagesForChat(db: any, chatId: string): Promise<ServerMess
     // Restore only the latest 100 messages per chat. Loading 500 for every
     // chat on each login multiplies D1 rows read as chat history grows.
     const rows: any = await db.prepare(
-      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 100'
+      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 50'
     ).bind(chatId).all();
 
     if (!rows || !rows.results) return [];
@@ -2049,10 +2016,10 @@ export default {
             // Incremental sync: cheaply find which chats the user is in,
             // then only do the expensive per-chat work (members + unread
             // count) for chats that actually have new messages.
-            const changedMessagesByChat = await getD1NewMessagesForUser(
-              env.DB, currentUserId, since, syncCutoff
-            );
-            const changedChatIds = Object.keys(changedMessagesByChat);
+            // Firebase owns all post-cutover messages. Do not query D1 messages
+            // during incremental/background sync.
+            const changedMessagesByChat: Record<string, ServerMessage[]> = {};
+            const changedChatIds: string[] = [];
 
             const changedChats: any[] = [];
             for (const cId of changedChatIds) {
@@ -2079,14 +2046,7 @@ export default {
                 }
               }
 
-              let unreadCount = 0;
-              try {
-                const unreadRow: any = await env.DB.prepare(
-                  `SELECT COUNT(*) as cnt FROM messages WHERE chat_id = ? AND sender_id != ? AND status IN ('sent', 'delivered', 'sending')`
-                ).bind(cId, currentUserId).first();
-                if (unreadRow) unreadCount = Number(unreadRow.cnt || 0);
-              } catch {}
-
+              const unreadCount = 0;\n
               userMessagesMap[cId] = newMsgs;
               changedChats.push({ ...chat, name: displayName, avatar: displayAvatar, members, unreadCount, pinned: false });
             }
