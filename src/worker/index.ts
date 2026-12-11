@@ -658,81 +658,8 @@ async function saveD1Chat(db: any, chat: ServerChat) {
   }
 }
 
-async function saveD1Message(db: any, msg: ServerMessage, updatedAt?: string) {
-  if (!db) return;
+// D1 message writes are disabled; message content is stored in Firebase only.
 
-  const effectiveUpdatedAt =
-    updatedAt ||
-    msg.isoDate ||
-    msg.timestamp ||
-    new Date().toISOString();
-
-  const values = [
-    msg.id,
-    msg.clientMsgId || null,
-    msg.chatId,
-    msg.senderId,
-    msg.senderName,
-    msg.text,
-    msg.timestamp,
-    msg.isoDate,
-    msg.status || 'sent',
-    msg.mediaUrl || null,
-    msg.mediaType || null,
-    msg.replyToId || null,
-    msg.replyToText || null,
-    msg.reactions ? JSON.stringify(msg.reactions) : null,
-    msg.isEncrypted ? 1 : 0,
-    msg.isEdited ? 1 : 0,
-    effectiveUpdatedAt,
-  ];
-
-  try {
-    await db.prepare(
-      `INSERT INTO messages
-       (id, client_msg_id, chat_id, sender_id, sender_name, text, timestamp,
-        iso_date, status, media_url, media_type, reply_to_id, reply_to_text,
-        reactions_json, is_encrypted, is_edited, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         text = excluded.text,
-         reactions_json = excluded.reactions_json,
-         is_edited = excluded.is_edited,
-         status = excluded.status,
-         updated_at = excluded.updated_at`
-    ).bind(...values).run();
-  } catch (firstError) {
-    // Recover automatically if a request reaches an older D1 schema before
-    // the startup migration has completed on that Worker isolate.
-    try {
-      await db.prepare(
-        `ALTER TABLE messages ADD COLUMN updated_at TEXT`
-      ).run();
-    } catch {}
-
-    try {
-      await db.prepare(
-        `INSERT INTO messages
-         (id, client_msg_id, chat_id, sender_id, sender_name, text, timestamp,
-          iso_date, status, media_url, media_type, reply_to_id, reply_to_text,
-          reactions_json, is_encrypted, is_edited, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           text = excluded.text,
-           reactions_json = excluded.reactions_json,
-           is_edited = excluded.is_edited,
-           status = excluded.status,
-           updated_at = excluded.updated_at`
-      ).bind(...values).run();
-    } catch (secondError) {
-      console.error('saveD1Message failed after schema recovery:', secondError);
-      // Do not turn a successfully received message into a client-side
-      // "sending" state solely because the sync metadata write failed.
-      // Re-throw only when the actual message row could not be persisted.
-      throw firstError;
-    }
-  }
-}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
