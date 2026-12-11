@@ -1,9 +1,12 @@
 // Cloudflare Worker Handler for AARVI E2EE Messenger
 import webPush from 'web-push';
+import { FirebaseRealtimeDatabase } from './firebase';
 
 export interface Env {
   DB?: any;
   JWT_SECRET: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  FIREBASE_DATABASE_URL?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -15,6 +18,17 @@ export interface Env {
 const DEFAULT_VAPID_PUBLIC_KEY = 'BI_i_mvWL_HWGZ4dk-hodyqyi7bi5hR4hVIaHQDb3ZbEyE2oE2PVeAYy61D1F23EpOwGi-mzJk8sBbptgdB3dJQ';
 const DEFAULT_VAPID_PRIVATE_KEY = 'olBy0P3ldKvbfSnJFZPz9EbXmVBxIWZ-fLFQO1o4_u4';
 const DEFAULT_VAPID_SUBJECT = 'mailto:admin@aarvi.app';
+
+function getFirebaseDatabase(env: Env): FirebaseRealtimeDatabase {
+  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON secret is not configured');
+  }
+  return new FirebaseRealtimeDatabase(
+    env.FIREBASE_DATABASE_URL || 'https://aarvi-live-default-rtdb.firebaseio.com',
+    env.FIREBASE_SERVICE_ACCOUNT_JSON
+  );
+}
+
 
 // D1 indexes keep incremental sync from scanning the entire messages table
 // once per chat on every poll. This cache is per Worker isolate; IF NOT EXISTS
@@ -1577,19 +1591,27 @@ export default {
         return jsonResponse({ chat: resChat }, 201);
       }
 
-      // 8. Get Messages for Chat
+      // 8. Get new Firebase messages for a chat. Legacy D1 history is
+      // loaded only by the initial /api/sync snapshot, never on chat re-open.
       if (pathname.match(/^\/api\/chats\/[^/]+\/messages$/) && request.method === 'GET') {
-        if (!decodedUser) {
-          return jsonResponse({ error: 'Unauthorized' }, 401);
-        }
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
         const chatId = pathname.split('/')[3];
-        let msgs: ServerMessage[] = [];
-        if (env.DB) {
-          msgs = await getD1MessagesForChat(env.DB, chatId);
-        } else {
-          msgs = messagesDb[chatId] || [];
+        const chat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+        if (!chat || !chat.memberIds.includes(decodedUser.id)) {
+          return jsonResponse({ error: 'Forbidden' }, 403);
         }
-        return jsonResponse({ chatId, messages: msgs });
+        try {
+          const db = getFirebaseDatabase(env);
+          const stored = await db.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const messages = Object.values(stored || {})
+            .filter((message) => message && message.chatId === chatId)
+            .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
+            .slice(-50);
+          return jsonResponse({ chatId, messages, source: 'firebase' });
+        } catch (error: any) {
+          console.error('[Firebase] Message fetch failed:', error);
+          return jsonResponse({ error: error?.message || 'Firebase message fetch failed' }, 503);
+        }
       }
 
       // 9. Send Message (/api/messages, /api/messages/send, /api/messages/reply)
@@ -1682,8 +1704,16 @@ export default {
         messagesDb[chatId].push(newMsg);
         chat.lastMessage = newMsg;
 
+        try {
+          const firebase = getFirebaseDatabase(env);
+          await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);
+        } catch (firebaseError: any) {
+          console.error('[Firebase] Message write failed:', firebaseError);
+          return jsonResponse({ error: firebaseError?.message || 'Firebase message write failed' }, 503);
+        }
+        // Keep chat metadata in D1; message content is Firebase-only from now on.
+        chat.lastMessage = newMsg;
         if (env.DB) {
-          await saveD1Message(env.DB, newMsg, serverNow);
           await saveD1Chat(env.DB, chat);
         }
 
