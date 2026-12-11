@@ -1581,30 +1581,26 @@ export default {
             return jsonResponse({ error: 'Forbidden' }, 403);
           }
           const firebase = getFirebaseDatabase(env);
-          let recentMessages: Record<string, ServerMessage> | null = null;
-          try {
-            recentMessages = await firebase.getLatest<Record<string, ServerMessage>>(
-              `chats/${chatId}/messages`, 50, 'isoDate'
-            );
-          } catch (queryError) {
-            // Compatibility fallback for conversations without the isoDate index.
-            console.warn('[Firebase] Read-receipt latest query failed; using compatibility read:', queryError);
-            recentMessages = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
-          }
+
+          // Use the same authoritative unread query as the chat-list badge.
+          // A latest-50 snapshot can leave older unread messages untouched,
+          // causing the unread count to remain non-zero after opening a chat.
+          const unreadMessages = await getFirebaseUnreadMessages(
+            firebase,
+            chatId,
+            currentUserId
+          );
 
           const updates: Record<string, unknown> = {};
-          for (const message of Object.values(recentMessages || {})) {
-            if (
-              message &&
-              message.chatId === chatId &&
-              message.senderId !== currentUserId &&
-              message.status !== 'read'
-            ) {
+          for (const message of unreadMessages) {
+            if (message?.id) {
               updates[`chats/${chatId}/messages/${message.id}/status`] = 'read';
               readMessageIds.push(message.id);
             }
           }
-          if (Object.keys(updates).length) await firebase.patch('', updates);
+          if (Object.keys(updates).length) {
+            await firebase.patch('', updates);
+          }
         } catch (e) {
           console.error('[Firebase] Failed to update message read status:', e);
           return jsonResponse({ error: 'Firebase read receipt update failed' }, 503);
