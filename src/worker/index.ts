@@ -30,32 +30,7 @@ function getFirebaseDatabase(env: Env): FirebaseRealtimeDatabase {
 }
 
 
-// D1 indexes keep incremental sync from scanning the entire messages table
-// once per chat on every poll. This cache is per Worker isolate; IF NOT EXISTS
-// makes initialization safe when several isolates start at once.
-let d1SyncIndexesReady = false;
-let d1SyncIndexesPromise: Promise<void> | null = null;
-
-async function ensureD1SyncIndexes(db: any): Promise<void> {
-  if (d1SyncIndexesReady) return;
-  if (!d1SyncIndexesPromise) {
-    d1SyncIndexesPromise = (async () => {
-      await db.batch([
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_updated_at ON messages (chat_id, updated_at)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_updated_id ON messages (chat_id, updated_at, id)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_iso_date ON messages (chat_id, iso_date)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages (chat_id, sender_id, status)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender ON messages (chat_id, status, sender_id)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_chat_members_user_id_chat_id ON chat_members (user_id, chat_id)')
-      ]);
-      d1SyncIndexesReady = true;
-    })().catch((error) => {
-      d1SyncIndexesPromise = null;
-      console.error('[D1] Failed to ensure sync indexes:', error);
-    });
-  }
-  await d1SyncIndexesPromise;
-}
+// Firebase is the sole source for message content and message history.
 
 export interface ServerUser {
   id: string;
@@ -707,192 +682,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
   }
 }
 
-async function getD1MessagesForChat(db: any, chatId: string): Promise<ServerMessage[]> {
-  if (!db) return [];
-  try {
-    // Restore only the latest 100 messages per chat. Loading 500 for every
-    // chat on each login multiplies D1 rows read as chat history grows.
-    const rows: any = await db.prepare(
-      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 50'
-    ).bind(chatId).all();
-
-    if (!rows || !rows.results) return [];
-
-    const msgs = rows.results.map((m: any) => ({
-      id: m.id,
-      clientMsgId: m.client_msg_id,
-      chatId: m.chat_id,
-      senderId: m.sender_id,
-      senderName: m.sender_name,
-      text: m.text,
-      timestamp: m.timestamp,
-      isoDate: m.iso_date,
-      status: m.status || 'sent',
-      mediaUrl: m.media_url,
-      mediaType: m.media_type,
-      replyToId: m.reply_to_id,
-      replyToText: m.reply_to_text,
-      reactions: parseReactionsJson(m.reactions_json),
-      isEncrypted: Boolean(m.is_encrypted),
-      isEdited: Boolean(m.is_edited),
-    }));
-    // D1 returned newest-first; the UI expects chronological order.
-    msgs.reverse();
-    messagesDb[chatId] = msgs;
-    return msgs;
-  } catch (err) {
-    console.error('getD1MessagesForChat error:', err);
-    return [];
-  }
-}
-
-// Incremental fetch used by /api/sync — only pulls messages newer than
-// `since` instead of re-reading up to 500 rows per chat on every call.
-async function getD1NewMessagesForUser(
-  db: any,
-  userId: string,
-  since: string,
-  until: string
-): Promise<Record<string, ServerMessage[]>> {
-  const grouped: Record<string, ServerMessage[]> = {};
-  const sinceMs = Date.parse(since);
-  const overlapSince = Number.isFinite(sinceMs)
-    ? new Date(sinceMs - 2000).toISOString()
-    : since;
-
-  let cursorUpdatedAt = overlapSince;
-  let cursorId = '';
-  const pageSize = 500;
-
-  // One indexed query for all of this user's chats, instead of one D1
-  // query per chat on every background sync tick.
-  while (true) {
-    const page: any = await db.prepare(
-      `SELECT * FROM messages
-       WHERE chat_id IN (
-         SELECT chat_id FROM chat_members WHERE user_id = ?
-       )
-         AND updated_at <= ?
-         AND (
-           updated_at > ?
-           OR (updated_at = ? AND id > ?)
-         )
-       ORDER BY updated_at ASC, id ASC
-       LIMIT ?`
-    ).bind(
-      userId, until, cursorUpdatedAt, cursorUpdatedAt, cursorId, pageSize
-    ).all();
-
-    const rows = page?.results || [];
-    if (rows.length === 0) break;
-
-    for (const m of rows) {
-      const msg: ServerMessage = {
-        id: m.id,
-        clientMsgId: m.client_msg_id,
-        chatId: m.chat_id,
-        senderId: m.sender_id,
-        senderName: m.sender_name,
-        text: m.text,
-        timestamp: m.timestamp,
-        isoDate: m.iso_date,
-        status: m.status || 'sent',
-        mediaUrl: m.media_url,
-        mediaType: m.media_type,
-        replyToId: m.reply_to_id,
-        replyToText: m.reply_to_text,
-        reactions: parseReactionsJson(m.reactions_json),
-        isEncrypted: Boolean(m.is_encrypted),
-        isEdited: Boolean(m.is_edited),
-      };
-      (grouped[m.chat_id] ||= []).push(msg);
-    }
-
-    const last = rows[rows.length - 1];
-    cursorUpdatedAt = last.updated_at;
-    cursorId = last.id;
-    if (rows.length < pageSize) break;
-  }
-
-  return grouped;
-}
-
-async function getD1NewMessagesForChat(
-  db: any,
-  chatId: string,
-  since?: string,
-  until?: string
-): Promise<ServerMessage[]> {
-  if (!db) return [];
-
-  try {
-    // A small overlap protects against timestamp precision/race boundaries.
-    // The client merges by message ID, so repeated rows are harmless.
-    const sinceMs = since ? Date.parse(since) : NaN;
-    const overlapSince = Number.isFinite(sinceMs)
-      ? new Date(sinceMs - 2000).toISOString()
-      : undefined;
-
-    // Initial snapshot must be the newest 100 messages, not the oldest 100.
-    if (!overlapSince) {
-      return await getD1MessagesForChat(db, chatId);
-    }
-
-    const allRows: any[] = [];
-    let cursorUpdatedAt = overlapSince;
-    let cursorId = '';
-    const pageSize = 500;
-
-    // Keyset pagination: never silently drop rows beyond the former 500 cap.
-    while (true) {
-      const page: any = await db.prepare(
-        `SELECT * FROM messages
-         WHERE chat_id = ?
-           AND updated_at <= ?
-           AND (
-             updated_at > ?
-             OR (updated_at = ? AND id > ?)
-           )
-         ORDER BY updated_at ASC, id ASC
-         LIMIT ?`
-      ).bind(
-        chatId, until || new Date().toISOString(),
-        cursorUpdatedAt, cursorUpdatedAt, cursorId, pageSize
-      ).all();
-
-      const rows = page?.results || [];
-      if (rows.length === 0) break;
-      allRows.push(...rows);
-
-      const last = rows[rows.length - 1];
-      cursorUpdatedAt = last.updated_at;
-      cursorId = last.id;
-      if (rows.length < pageSize) break;
-    }
-
-    return allRows.map((m: any) => ({
-      id: m.id,
-      clientMsgId: m.client_msg_id,
-      chatId: m.chat_id,
-      senderId: m.sender_id,
-      senderName: m.sender_name,
-      text: m.text,
-      timestamp: m.timestamp,
-      isoDate: m.iso_date,
-      status: m.status || 'sent',
-      mediaUrl: m.media_url,
-      mediaType: m.media_type,
-      replyToId: m.reply_to_id,
-      replyToText: m.reply_to_text,
-      reactions: parseReactionsJson(m.reactions_json),
-      isEncrypted: Boolean(m.is_encrypted),
-      isEdited: Boolean(m.is_edited),
-    }));
-  } catch (err) {
-    console.error('getD1NewMessagesForChat error:', err);
-    return [];
-  }
-}
+// Legacy D1 messages are intentionally not loaded after Firebase cutover.
 
 async function saveD1User(db: any, user: ServerUser) {
   if (!db) return;
@@ -2002,91 +1792,23 @@ export default {
         return jsonResponse({ success: true, status: newStatus, lastSeen });
       }
 
-      // 17. Full Sync (now incremental — chats AND messages are only
-      // recomputed when something actually changed, not on every poll)
+      // 17. Sync chat metadata only. Message history/content is Firebase-only.
       if (pathname === '/api/sync' && request.method === 'GET') {
         if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
         const currentUserId = decodedUser.id;
-        const since = url.searchParams.get('since') || undefined;
-
-        // Capture the upper bound before reading D1. Anything written after
-        // this point is intentionally picked up by the next sync using this
-        // timestamp as its cursor.
         const syncCutoff = new Date().toISOString();
-
         let userChats: any[] = [];
-        const userMessagesMap: Record<string, ServerMessage[]> = {};
-
         if (env.DB) {
-          // Ensure indexes once per Worker isolate so incremental sync can seek
-          // directly to this user's chat messages instead of scanning the table.
-          await ensureD1SyncIndexes(env.DB);
-          if (!since) {
-            // First sync after login/reload: full snapshot, as before.
-            userChats = await getD1ChatsForUser(env.DB, currentUserId);
-            for (const c of userChats) {
-              const newMsgs = await getD1NewMessagesForChat(env.DB, c.id, since, syncCutoff);
-              if (newMsgs.length > 0) {
-                userMessagesMap[c.id] = newMsgs;
-              }
-            }
-          } else {
-            // Incremental sync: cheaply find which chats the user is in,
-            // then only do the expensive per-chat work (members + unread
-            // count) for chats that actually have new messages.
-            // Firebase owns all post-cutover messages. Do not query D1 messages
-            // during incremental/background sync.
-            const changedMessagesByChat: Record<string, ServerMessage[]> = {};
-            const changedChatIds: string[] = [];
-
-            const changedChats: any[] = [];
-            for (const cId of changedChatIds) {
-              const newMsgs = changedMessagesByChat[cId];
-              const chat = await getD1ChatById(env.DB, cId);
-              if (!chat) continue;
-
-              const rawMembers = await Promise.all(chat.memberIds.map((mId) => getFullUser(env.DB, mId)));
-              const members = rawMembers.filter((m): m is ServerUser => m !== null);
-
-              let displayName = chat.name;
-              let displayAvatar = chat.avatar;
-              if (!chat.isGroup && !chat.isSecret) {
-                const otherUser = members.find((m) => m.id !== currentUserId);
-                // Ignore orphaned direct chats after a user is removed from D1.
-                if (!otherUser) continue;
-                displayName = otherUser.name;
-                displayAvatar = otherUser.avatar || generateInitialsAvatarSvg(otherUser.name, otherUser.username);
-              } else if (chat.isSecret) {
-                const otherUser = members.find((m) => m.id !== currentUserId);
-                if (otherUser) {
-                  displayName = `🔒 Secret Vault (${otherUser.name})`;
-                  displayAvatar = otherUser.avatar;
-                }
-              }
-
-              const unreadCount = 0;
-              userMessagesMap[cId] = newMsgs;
-              changedChats.push({ ...chat, name: displayName, avatar: displayAvatar, members, unreadCount, pinned: false });
-            }
-            userChats = changedChats; // may be empty — that's expected and cheap
-          }
+          userChats = await getD1ChatsForUser(env.DB, currentUserId);
         } else {
-          userChats = Object.values(chatsDb).filter((c) => c.memberIds.includes(currentUserId));
-          if (!since) {
-            for (const c of userChats) {
-              userMessagesMap[c.id] = messagesDb[c.id] || [];
-            }
-          }
+          userChats = Object.values(chatsDb).filter((chat) => chat.memberIds.includes(currentUserId));
         }
-
         return jsonResponse({
           timestamp: syncCutoff,
-          // On incremental syncs, omit `chats` entirely when nothing changed
-          // so the frontend doesn't wipe its existing chat list with an
-          // empty array (see App.tsx merge logic).
-          chats: (since && userChats.length === 0) ? undefined : userChats,
-          messagesMap: userMessagesMap,
-          isPartial: Boolean(since),
+          chats: userChats,
+          messagesMap: {},
+          isPartial: false,
+          messageSource: 'firebase',
         });
       }
 
