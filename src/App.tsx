@@ -1219,6 +1219,105 @@ export default function App() {
   ]);
 
   /*
+   * Durable active-chat message refresh.
+   *
+   * Worker SSE broadcasts are isolate-local and can be missed when sender
+   * and recipient requests land on different Cloudflare instances. Poll only
+   * the currently open chat, merge its latest 50 Firebase messages, and mark
+   * newly observed incoming messages read while the chat is visible.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.id || !activeChatId) return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const refreshActiveChat = async () => {
+      if (
+        cancelled ||
+        inFlight ||
+        document.visibilityState !== 'visible'
+      ) return;
+
+      inFlight = true;
+      try {
+        const result = await apiFetchMessages(activeChatId);
+        if (cancelled || !Array.isArray(result?.messages)) return;
+
+        const serverMessages = result.messages as Message[];
+
+        setMessagesMap((previous) => ({
+          ...previous,
+          [activeChatId]: mergeServerAndLocalMessages(
+            previous[activeChatId] || [],
+            serverMessages,
+            deletedMessageIdsRef.current
+          )
+        }));
+
+        const latest = serverMessages[serverMessages.length - 1];
+        if (latest) {
+          setChats((previous) => (previous || []).map((chat) =>
+            chat.id === activeChatId
+              ? { ...chat, lastMessage: latest }
+              : chat
+          ));
+        }
+
+        // If the active conversation contains incoming messages not yet read,
+        // acknowledge them against Firebase. Do not write when nothing is unread.
+        const hasUnreadIncoming = serverMessages.some((message) =>
+          message.senderId !== currentUser.id && message.status !== 'read'
+        );
+
+        if (hasUnreadIncoming && !cancelled) {
+          const readResult = await apiMarkRead(activeChatId);
+          if (readResult && !cancelled) {
+            const readIds = new Set<string>(
+              Array.isArray((readResult as any).readMessageIds)
+                ? (readResult as any).readMessageIds
+                : []
+            );
+
+            setMessagesMap((previous) => ({
+              ...previous,
+              [activeChatId]: (previous[activeChatId] || []).map((message) =>
+                readIds.has(message.id)
+                  ? { ...message, status: 'read' }
+                  : message
+              )
+            }));
+
+            setChats((previous) => (previous || []).map((chat) =>
+              chat.id === activeChatId
+                ? { ...chat, unreadCount: 0 }
+                : chat
+            ));
+          }
+        }
+      } catch {
+        // Retain the last known messages and retry on the next interval.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    refreshActiveChat();
+    const interval = setInterval(refreshActiveChat, 10000);
+    const handleResume = () => refreshActiveChat();
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [isLoggedIn, currentUser?.id, activeChatId]);
+
+  /*
    * Read-receipt reconciliation for the active conversation.
    * SSE is best-effort across Cloudflare isolates, so fetch the authoritative
    * Firebase receipt snapshot while this chat is visible. Only the active chat
