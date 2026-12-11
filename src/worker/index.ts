@@ -1812,6 +1812,24 @@ export default {
         return jsonResponse({ success: true, pinnedMessageId: messageId });
       }
 
+      // Read-receipt snapshot for the active chat. Firebase is authoritative for new messages.
+      if (pathname.match(/^\/api\/chats\/[^/]+\/receipts$/) && request.method === 'GET') {
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+        const chatId = pathname.split('/')[3];
+        try {
+          const chat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+          if (!chat || !chat.memberIds.includes(decodedUser.id)) return jsonResponse({ error: 'Forbidden' }, 403);
+          const firebase = getFirebaseDatabase(env);
+          const stored = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const receipts = Object.values(stored || {}).filter((message) => message && message.senderId === decodedUser.id)
+            .slice(-50).map((message) => ({ messageId: message.id, status: message.status || 'sent' }));
+          return jsonResponse({ chatId, receipts });
+        } catch (error: any) {
+          console.error('[Firebase] Receipt lookup failed:', error);
+          return jsonResponse({ error: error?.message || 'Receipt lookup failed' }, 503);
+        }
+      }
+
       // 14. Mark Read
       if (pathname.match(/^\/api\/chats\/[^/]+\/read$/) && request.method === 'POST') {
         if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
@@ -1942,6 +1960,31 @@ export default {
         } catch (e) {
           console.warn('[Typing] Failed to read typing state:', e);
           return jsonResponse({ typing: null });
+        }
+      }
+
+      // Presence lookup for members across different Cloudflare Worker instances.
+      if (pathname === '/api/presence' && request.method === 'GET') {
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+        if (!env.DB) return jsonResponse({ presence: [] });
+        const requestedIds = (url.searchParams.get('userIds') || '')
+          .split(',').map((id) => id.trim()).filter(Boolean).slice(0, 100);
+        if (!requestedIds.length) return jsonResponse({ presence: [] });
+        try {
+          const placeholders = requestedIds.map(() => '?').join(',');
+          const result: any = await env.DB.prepare(
+            `SELECT id, status, last_seen, last_active_timestamp FROM users WHERE id IN (${placeholders})`
+          ).bind(...requestedIds).all();
+          const now = Date.now();
+          const presence = (result?.results || []).map((row: any) => {
+            const lastActive = Number(row.last_active_timestamp || 0);
+            const isFresh = lastActive > 0 && now - lastActive <= 90000;
+            return { userId: row.id, status: isFresh && row.status === 'online' ? 'online' : 'offline', lastSeen: row.last_seen || null };
+          });
+          return jsonResponse({ presence });
+        } catch (error) {
+          console.error('[Presence] Lookup failed:', error);
+          return jsonResponse({ presence: [] });
         }
       }
 
