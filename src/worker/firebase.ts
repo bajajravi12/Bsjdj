@@ -92,11 +92,20 @@ export class FirebaseRealtimeDatabase {
     }
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    query: Record<string, string> = {}
+  ): Promise<T> {
     const token = await createGoogleAccessToken(this.account);
     const cleanPath = path.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+    const requestUrl = new URL(this.databaseUrl + "/" + cleanPath + ".json");
+    requestUrl.searchParams.set("access_token", token);
+    for (const [key, value] of Object.entries(query)) {
+      requestUrl.searchParams.set(key, value);
+    }
     const response = await fetch(
-      this.databaseUrl + "/" + cleanPath + ".json?access_token=" + encodeURIComponent(token),
+      requestUrl.toString(),
       { ...init, headers: { "Content-Type": "application/json", ...(init.headers || {}) } }
     );
     if (!response.ok) {
@@ -109,6 +118,20 @@ export class FirebaseRealtimeDatabase {
 
   get<T>(path: string): Promise<T | null> {
     return this.request<T | null>(path);
+  }
+
+  getLatest<T>(path: string, limit: number, orderBy = "isoDate"): Promise<T | null> {
+    return this.request<T | null>(path, {}, {
+      orderBy: JSON.stringify(orderBy),
+      limitToLast: String(Math.max(1, Math.min(100, Math.floor(limit)))),
+    });
+  }
+
+  getByFieldValue<T>(path: string, field: string, value: string): Promise<T | null> {
+    return this.request<T | null>(path, {}, {
+      orderBy: JSON.stringify(field),
+      equalTo: JSON.stringify(value),
+    });
   }
 
   put<T>(path: string, value: unknown): Promise<T> {
