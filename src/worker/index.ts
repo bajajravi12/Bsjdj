@@ -609,6 +609,7 @@ async function getD1ChatById(db: any, chatId: string): Promise<ServerChat | null
 
     // Message previews are hydrated from the client cache / Firebase, not D1.
     const lastMsg: ServerMessage | undefined = undefined;
+    const chatObj: ServerChat = {
       id: cRow.id,
       name: cRow.name,
       avatar: cRow.avatar || '',
