@@ -1602,52 +1602,21 @@ export default {
           return jsonResponse({ error: 'Conversation not found' }, 404);
         }
 
-        if (clientMsgId && env.DB) {
-          try {
-            // Idempotency: if the same client request is retried after the
-            // original request already committed, return the COMPLETE
-            // persisted message. Returning only {id,text} here caused the
-            // frontend's optimistic message and the server-confirmed
-            // message to be rendered as two separate messages because the
-            // confirmation was missing clientMsgId.
-            const existingRow: any = await env.DB.prepare(
-              'SELECT * FROM messages WHERE client_msg_id = ? AND sender_id = ? LIMIT 1'
-            ).bind(clientMsgId, currentUserId).first();
-
-            if (existingRow) {
-              const existingMessage: ServerMessage = {
-                id: existingRow.id,
-                clientMsgId: existingRow.client_msg_id,
-                chatId: existingRow.chat_id,
-                senderId: existingRow.sender_id,
-                senderName: existingRow.sender_name,
-                text: existingRow.text,
-                timestamp: existingRow.timestamp,
-                isoDate: existingRow.iso_date,
-                status: existingRow.status || 'sent',
-                mediaType: existingRow.media_type,
-                mediaUrl: existingRow.media_url,
-                replyToId: existingRow.reply_to_id,
-                replyToText: existingRow.reply_to_text,
-                reactions: parseReactionsJson(existingRow.reactions_json),
-                isEncrypted: Boolean(existingRow.is_encrypted),
-                isEdited: Boolean(existingRow.is_edited),
-              };
-
-              return jsonResponse({
-                success: true,
-                duplicate: true,
-                message: existingMessage,
-              }, 200);
-            }
-          } catch {}
-        }
+        // Firebase is the idempotency authority for new messages. A stable
+        // message key derived from sender + clientMsgId makes concurrent retries
+        // overwrite the same RTDB node instead of creating duplicate messages.
+        const stableMessageId = clientMsgId
+          ? 'msg-' + Array.from(new Uint8Array(await crypto.subtle.digest(
+              'SHA-256',
+              new TextEncoder().encode(currentUserId + ':' + clientMsgId)
+            ))).map((byte) => byte.toString(16).padStart(2, '0')).join('')
+          : '';
 
         const senderUser = await getFullUser(env.DB, currentUserId);
         if (!senderUser) {
           return jsonResponse({ error: 'Unauthorized: Sender user profile not found' }, 401);
         }
-        const msgId = `msg-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const msgId = stableMessageId || `msg-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
         // Never use the sender's device clock for the sync cursor.
         // The server timestamp is authoritative for ordering and incremental sync.
@@ -1676,6 +1645,13 @@ export default {
 
         try {
           const firebase = getFirebaseDatabase(env);
+          // Fast retry path: return the already committed Firebase message.
+          if (clientMsgId) {
+            const existingMessage = await firebase.get<ServerMessage>(`chats/${chatId}/messages/${msgId}`);
+            if (existingMessage) {
+              return jsonResponse({ success: true, duplicate: true, message: existingMessage }, 200);
+            }
+          }
           await firebase.put(`chats/${chatId}/messages/${msgId}`, newMsg);
           await firebase.put(`messageIndex/${msgId}`, { chatId, senderId: currentUserId });
         } catch (firebaseError: any) {
