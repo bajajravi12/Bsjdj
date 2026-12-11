@@ -818,7 +818,6 @@ async function getD1NewMessagesForUser(
 }
 
 async function getD1NewMessagesForChat(
-async function getD1NewMessagesForChat(
   db: any,
   chatId: string,
   since?: string,
