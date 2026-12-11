@@ -1816,29 +1816,24 @@ export default {
 
         let readMessageIds: string[] = [];
 
-        if (env.DB) {
-          try {
-            const now = new Date().toISOString();
-
-            // Mark all currently unread incoming messages in this chat as read.
-            // The composite index on (chat_id, sender_id, status) keeps this
-            // targeted to the current conversation and avoids the old LIMIT 50
-            // bug where the badge cleared but older unread messages stayed unread.
-            const unreadRows: any = await env.DB.prepare(
-              `UPDATE messages
-               SET status = 'read', updated_at = ?
-               WHERE chat_id = ?
-                 AND sender_id != ?
-                 AND status IN ('sent', 'delivered', 'sending')
-               RETURNING id`
-            ).bind(now, chatId, currentUserId).all();
-
-            readMessageIds = (unreadRows?.results || [])
-              .map((row: any) => row.id)
-              .filter(Boolean);
-          } catch (e) {
-            console.error('Failed to update message read status in D1:', e);
+        try {
+          const chat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+          if (!chat || !chat.memberIds.includes(currentUserId)) {
+            return jsonResponse({ error: 'Forbidden' }, 403);
           }
+          const firebase = getFirebaseDatabase(env);
+          const stored = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          const updates: Record<string, unknown> = {};
+          for (const [id, message] of Object.entries(stored || {})) {
+            if (message.senderId !== currentUserId && message.status !== 'read') {
+              updates[`chats/${chatId}/messages/${id}/status`] = 'read';
+              readMessageIds.push(id);
+            }
+          }
+          if (Object.keys(updates).length) await firebase.patch('', updates);
+        } catch (e) {
+          console.error('[Firebase] Failed to update message read status:', e);
+          return jsonResponse({ error: 'Firebase read receipt update failed' }, 503);
         }
 
         // SSE gives an immediate receipt when both clients share an instance.
