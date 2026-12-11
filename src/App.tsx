@@ -30,6 +30,8 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
+  apiFetchPresence,
+  apiFetchReadReceipts,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
@@ -1393,6 +1395,57 @@ export default function App() {
       stopped = true;
       clearInterval(timer);
     };
+  }, [isLoggedIn, currentUser?.id, activeChatId]);
+
+  // Cross-instance presence refresh: SSE alone is isolate-local on Workers.
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser) return;
+    let stopped = false;
+    const refreshPresence = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const ids = Array.from(new Set((chats || []).flatMap((chat: any) => [
+        ...(chat.memberIds || []),
+        ...((chat.members || []).map((member: any) => member.id)),
+      ]).filter((id: string) => id && id !== currentUser.id)));
+      if (!ids.length) return;
+      const result = await apiFetchPresence(ids);
+      if (stopped || !Array.isArray(result?.presence)) return;
+      const byId = new Map(result.presence.map((item: any) => [item.userId, item]));
+      setChats((prev) => (prev || []).map((chat: any) => ({
+        ...chat,
+        members: (chat.members || []).map((member: any) => {
+          const fresh: any = byId.get(member.id);
+          return fresh ? { ...member, status: fresh.status, lastSeen: fresh.lastSeen || member.lastSeen } : member;
+        }),
+      })));
+    };
+    refreshPresence();
+    const timer = setInterval(refreshPresence, 12000);
+    const onVisible = () => { if (document.visibilityState === 'visible') refreshPresence(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { stopped = true; clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [isLoggedIn, currentUser?.id, chats.length]);
+
+  // Cross-instance read receipts: poll only the currently open chat, never D1 message rows.
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser || !activeChatId) return;
+    let stopped = false;
+    const refreshReceipts = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const result = await apiFetchReadReceipts(activeChatId);
+      if (stopped || !Array.isArray(result?.receipts) || !result.receipts.length) return;
+      const statusById = new Map(result.receipts.map((item: any) => [item.messageId, item.status]));
+      setMessagesMap((prev) => ({
+        ...prev,
+        [activeChatId]: (prev[activeChatId] || []).map((message) => {
+          const status = statusById.get(message.id);
+          return status && status !== message.status ? { ...message, status } : message;
+        }),
+      }));
+    };
+    refreshReceipts();
+    const timer = setInterval(refreshReceipts, 5000);
+    return () => { stopped = true; clearInterval(timer); };
   }, [isLoggedIn, currentUser?.id, activeChatId]);
 
   /*
