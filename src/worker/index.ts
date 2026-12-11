@@ -1973,8 +1973,15 @@ export default {
         try {
           const placeholders = requestedIds.map(() => '?').join(',');
           const result: any = await env.DB.prepare(
-            `SELECT id, status, last_seen, last_active_timestamp FROM users WHERE id IN (${placeholders})`
-          ).bind(...requestedIds).all();
+            `SELECT u.id, u.status, u.last_seen, u.last_active_timestamp
+             FROM users u
+             WHERE u.id IN (${placeholders})
+               AND EXISTS (
+                 SELECT 1 FROM chat_members mine
+                 JOIN chat_members theirs ON theirs.chat_id = mine.chat_id
+                 WHERE mine.user_id = ? AND theirs.user_id = u.id
+               )`
+          ).bind(...requestedIds, decodedUser.id).all();
           const now = Date.now();
           const presence = (result?.results || []).map((row: any) => {
             const lastActive = Number(row.last_active_timestamp || 0);
