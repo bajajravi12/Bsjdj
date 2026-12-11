@@ -1724,7 +1724,7 @@ export default {
         const syncCutoff = new Date().toISOString();
         let userChats: any[] = [];
         if (env.DB) {
-          userChats = await getD1ChatsForUser(env.DB, currentUserId);
+          userChats = await getD1ChatsForUser(env.DB, currentUserId, env, true);
         } else {
           userChats = Object.values(chatsDb).filter((chat) => chat.memberIds.includes(currentUserId));
         }
