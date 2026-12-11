@@ -113,17 +113,21 @@ function mergeServerAndLocalMessages(
     }
   }
 
-  return Array.from(messagesById.values()).sort((a, b) => {
-    const aTime = new Date(
-      a.isoDate || a.timestamp
-    ).getTime();
+  // Keep a rolling 50-message window across legacy D1 history and
+  // new Firebase messages. Older D1 rows remain stored but leave the UI.
+  return Array.from(messagesById.values())
+    .sort((a, b) => {
+      const aTime = new Date(
+        a.isoDate || a.timestamp
+      ).getTime();
 
-    const bTime = new Date(
-      b.isoDate || b.timestamp
-    ).getTime();
+      const bTime = new Date(
+        b.isoDate || b.timestamp
+      ).getTime();
 
-    return aTime - bTime;
-  });
+      return aTime - bTime;
+    })
+    .slice(-50);
 }
 
 export default function App() {
