@@ -34,6 +34,7 @@ import {
   subscribeRealtimeEvents,
   apiSync,
   apiMarkRead,
+  apiMarkDelivered,
   apiFetchReadReceipts,
   clearAuthToken,
   getAuthToken
@@ -452,6 +453,18 @@ export default function App() {
               message,
               chatId
             } = data;
+
+            // Acknowledge incoming messages as delivered unless this chat is
+            // already visible, where the read handler will mark them as read.
+            if (
+              message.senderId !== currentUser.id &&
+              !(
+                activeChatIdRef.current === chatId &&
+                document.visibilityState === 'visible'
+              )
+            ) {
+              void apiMarkDelivered(message.id);
+            }
 
             setMessagesMap((prevMap) => ({
               ...prevMap,

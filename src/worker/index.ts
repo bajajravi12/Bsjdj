@@ -1512,14 +1512,58 @@ export default {
           const chat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
           if (!chat || !chat.memberIds.includes(decodedUser.id)) return jsonResponse({ error: 'Forbidden' }, 403);
           const firebase = getFirebaseDatabase(env);
-          const stored = await firebase.getLatest<Record<string, ServerMessage>>(`chats/${chatId}/messages`, 50, "isoDate");
+          let stored: Record<string, ServerMessage> | null = null;
+          try {
+            stored = await firebase.getLatest<Record<string, ServerMessage>>(
+              `chats/${chatId}/messages`, 50, "isoDate"
+            );
+          } catch (queryError) {
+            // Keep receipts working for older conversations without the isoDate index.
+            console.warn('[Firebase] Receipt latest query failed; using compatibility read:', queryError);
+            stored = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          }
           const receipts = Object.values(stored || {}).filter((message) => message && message.senderId === decodedUser.id)
             .sort((a, b) => Date.parse(a.isoDate || a.timestamp) - Date.parse(b.isoDate || b.timestamp))
+            .slice(-50)
             .map((message) => ({ messageId: message.id, status: message.status || 'sent' }));
           return jsonResponse({ chatId, receipts });
         } catch (error: any) {
           console.error('[Firebase] Receipt lookup failed:', error);
           return jsonResponse({ error: error?.message || 'Receipt lookup failed' }, 503);
+        }
+      }
+
+      // 13.5 Acknowledge delivery after the recipient client receives a new-message event.
+      if (pathname.match(/^\/api\/messages\/[^/]+\/delivered$/) && request.method === 'POST') {
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+        const messageId = pathname.split('/')[3];
+        try {
+          const firebase = getFirebaseDatabase(env);
+          const index = await firebase.get<{ chatId: string; senderId: string }>(`messageIndex/${messageId}`);
+          if (!index) return jsonResponse({ error: 'Message not found' }, 404);
+          const chat = env.DB ? await getD1ChatById(env.DB, index.chatId) : chatsDb[index.chatId];
+          if (!chat || !chat.memberIds.includes(decodedUser.id)) {
+            return jsonResponse({ error: 'Forbidden' }, 403);
+          }
+          if (index.senderId === decodedUser.id) {
+            return jsonResponse({ success: true, duplicate: true, status: 'sent' });
+          }
+
+          const message = await firebase.get<ServerMessage>(`chats/${index.chatId}/messages/${messageId}`);
+          if (!message) return jsonResponse({ error: 'Message not found' }, 404);
+
+          if (message.status === 'sent') {
+            await firebase.patch(`chats/${index.chatId}/messages/${messageId}`, { status: 'delivered' });
+            await broadcastEvent('message:delivered', {
+              chatId: index.chatId,
+              deliveredMessageIds: [messageId]
+            }, [index.senderId]);
+          }
+
+          return jsonResponse({ success: true, messageId, status: message.status === 'sent' ? 'delivered' : message.status });
+        } catch (error: any) {
+          console.error('[Firebase] Delivery acknowledgement failed:', error);
+          return jsonResponse({ error: error?.message || 'Delivery acknowledgement failed' }, 503);
         }
       }
 
@@ -1537,11 +1581,28 @@ export default {
             return jsonResponse({ error: 'Forbidden' }, 403);
           }
           const firebase = getFirebaseDatabase(env);
-          const unreadMessages = await getFirebaseUnreadMessages(firebase, chatId, currentUserId);
+          let recentMessages: Record<string, ServerMessage> | null = null;
+          try {
+            recentMessages = await firebase.getLatest<Record<string, ServerMessage>>(
+              `chats/${chatId}/messages`, 50, 'isoDate'
+            );
+          } catch (queryError) {
+            // Compatibility fallback for conversations without the isoDate index.
+            console.warn('[Firebase] Read-receipt latest query failed; using compatibility read:', queryError);
+            recentMessages = await firebase.get<Record<string, ServerMessage>>(`chats/${chatId}/messages`);
+          }
+
           const updates: Record<string, unknown> = {};
-          for (const message of unreadMessages) {
-            updates[`chats/${chatId}/messages/${message.id}/status`] = 'read';
-            readMessageIds.push(message.id);
+          for (const message of Object.values(recentMessages || {})) {
+            if (
+              message &&
+              message.chatId === chatId &&
+              message.senderId !== currentUserId &&
+              message.status !== 'read'
+            ) {
+              updates[`chats/${chatId}/messages/${message.id}/status`] = 'read';
+              readMessageIds.push(message.id);
+            }
           }
           if (Object.keys(updates).length) await firebase.patch('', updates);
         } catch (e) {

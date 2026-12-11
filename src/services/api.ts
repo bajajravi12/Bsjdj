@@ -690,6 +690,22 @@ export const apiFetchPresence = async (
   }
 };
 
+export const apiMarkDelivered = async (messageId: string) => {
+  const token = getAuthToken();
+  if (!token) return false;
+  try {
+    const res = await fetch(`${API_BASE}/messages/${encodeURIComponent(messageId)}/delivered`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return false;
+    const result = await parseResponseJson(res);
+    return Boolean(result?.success);
+  } catch {
+    return false;
+  }
+};
+
 export const apiFetchReadReceipts = async (chatId: string) => {
   const token = getAuthToken();
   if (!token) return { receipts: [] };
