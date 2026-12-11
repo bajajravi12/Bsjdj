@@ -393,7 +393,8 @@ export default function App() {
         } catch {}
       }
 
-      setChats(fetchedChats);
+      // Hydrate message previews before rendering the chat list. This avoids
+      // showing a misleading "No message yet" state during the Firebase fetch.
 
       // Fetch the latest 50 messages for each chat from Firebase only.
       const snapshots = await Promise.all(fetchedChats.map(async (chat) => {
@@ -410,10 +411,18 @@ export default function App() {
         seedHistoricMessageIds(snapshot.messages.map((message) => message.id));
       }
       setMessagesMap(firebaseMap);
-      setChats((prev) => (prev || []).map((chat) => {
-        const latest = firebaseMap[chat.id]?.[firebaseMap[chat.id].length - 1];
-        return latest ? { ...chat, lastMessage: latest } : chat;
-      }));
+      setChats((prev) => {
+        const existingById = new Map((prev || []).map((chat) => [chat.id, chat]));
+        return fetchedChats.map((chat) => {
+          const latest = firebaseMap[chat.id]?.[firebaseMap[chat.id].length - 1];
+          const existing = existingById.get(chat.id);
+          return {
+            ...existing,
+            ...chat,
+            ...(latest ? { lastMessage: latest } : {}),
+          } as Chat;
+        });
+      });
     };
 
     loadAccountData().catch(() => {});
