@@ -1214,11 +1214,11 @@ export default function App() {
         const result = await apiFetchReadReceipts(activeChatId);
         if (cancelled || !Array.isArray(result?.receipts)) return;
 
-        const receiptByMessageId = new Map(
+        const receiptByMessageId = new Map<string, string>(
           result.receipts.map((receipt: { messageId: string; status: string }) => [
             receipt.messageId,
             receipt.status
-          ])
+          ] as [string, string])
         );
 
         if (receiptByMessageId.size === 0) return;
