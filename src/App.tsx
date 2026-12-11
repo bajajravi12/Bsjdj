@@ -95,9 +95,25 @@ function mergeServerAndLocalMessages(
     }
 
     if (existing) {
+      // Receipt states are monotonic: a stale Firebase/SSE snapshot must
+      // never downgrade a locally confirmed delivered/read receipt.
+      const receiptRank: Record<string, number> = {
+        sending: 0,
+        sent: 1,
+        delivered: 2,
+        read: 3
+      };
+      const existingStatus = existing.status || 'sending';
+      const incomingStatus = incoming.status || 'sending';
+      const mergedStatus =
+        (receiptRank[incomingStatus] ?? 0) >= (receiptRank[existingStatus] ?? 0)
+          ? incomingStatus
+          : existingStatus;
+
       messagesById.set(incoming.id, {
         ...existing,
         ...incoming,
+        status: mergedStatus as Message['status'],
 
         // Preserve the original local timestamp.
         isoDate: existing.isoDate || incoming.isoDate,
@@ -1273,16 +1289,12 @@ export default function App() {
         if (hasUnreadIncoming && !cancelled) {
           const readResult = await apiMarkRead(activeChatId);
           if (readResult && !cancelled) {
-            const readIds = new Set<string>(
-              Array.isArray((readResult as any).readMessageIds)
-                ? (readResult as any).readMessageIds
-                : []
-            );
-
+            // This chat is currently visible, so every incoming message in
+            // the fetched window is now considered read locally as well.
             setMessagesMap((previous) => ({
               ...previous,
               [activeChatId]: (previous[activeChatId] || []).map((message) =>
-                readIds.has(message.id)
+                message.senderId !== currentUser.id
                   ? { ...message, status: 'read' }
                   : message
               )
