@@ -1733,8 +1733,9 @@ export default {
           const now = Date.now();
           const presence = (result?.results || []).map((row: any) => {
             const lastActive = Number(row.last_active_timestamp || 0);
-            const isFresh = lastActive > 0 && now - lastActive <= 90000;
-            return { userId: row.id, status: isFresh && row.status === 'online' ? 'online' : 'offline', lastSeen: row.last_seen || null };
+            const isFresh = lastActive > 0 && now - lastActive <= 75000;
+            const status = isFresh && (row.status === 'online' || row.status === 'away') ? row.status : 'offline';
+            return { userId: row.id, status, lastSeen: row.last_seen || null };
           });
           return jsonResponse({ presence });
         } catch (error) {
@@ -1754,7 +1755,7 @@ export default {
 
         const { status } = body;
         const currentUserId = userToAuth.id;
-        const newStatus = status === 'offline' ? 'offline' : 'online';
+        const newStatus = status === 'offline' ? 'offline' : status === 'away' ? 'away' : 'online';
         const lastSeen = new Date().toISOString();
 
         if (usersDb[currentUserId]) {
