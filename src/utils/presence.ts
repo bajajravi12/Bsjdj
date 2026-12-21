@@ -16,16 +16,18 @@ export function formatLastSeen(status?: string, lastSeen?: string | number): {
 
   const now = new Date();
 
-  // If lastSeen timestamp is older than 45 seconds (45,000ms), override status to offline!
+  // Keep the UI threshold aligned with the server's 75-second heartbeat window.
   if (date) {
     const timeSinceLastSeen = Math.max(0, now.getTime() - date.getTime());
-    if (timeSinceLastSeen >= 45000) {
-      status = 'offline';
-    }
+    if (timeSinceLastSeen >= 75000) status = 'offline';
   }
 
   if (status === 'online') {
     return { text: 'Online', isOnline: true };
+  }
+
+  if (status === 'away') {
+    return { text: 'Away', isOnline: false };
   }
 
   if (!lastSeen) {
