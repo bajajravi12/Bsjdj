@@ -30,6 +30,7 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
+  apiFetchPresence,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
@@ -1433,83 +1434,109 @@ export default function App() {
   }, [isLoggedIn, currentUser?.id, activeChatId]);
 
   /*
-   * Presence heartbeat.
-   *
-   * Online/offline system remains active.
+   * Cross-instance presence reconciliation.
+   * D1 is the shared source of truth; SSE events are only a fast hint.
    */
   useEffect(() => {
-    if (!isLoggedIn || !currentUser) {
-      return;
-    }
+    if (!isLoggedIn || !currentUser?.id || !chats.length) return;
 
-    apiSendPresence(
-      'online'
-    ).catch(() => {});
+    let stopped = false;
+    let inFlight = false;
 
-    const interval =
-      setInterval(
-        () => {
-          apiSendPresence(
-            'online'
-          ).catch(() => {});
-        },
-        45000
-      );
+    const refreshPresence = async () => {
+      if (stopped || inFlight || document.visibilityState !== 'visible') return;
+      const userIds = Array.from(new Set(
+        chats.flatMap((chat) => (chat.members || [])
+          .map((member) => member.id)
+          .filter((id) => Boolean(id) && id !== currentUser.id && id !== 'usr-self'))
+      )).slice(0, 100);
+      if (!userIds.length) return;
 
-    const handleBeforeUnload =
-      () => {
-        try {
-          const blob =
-            new Blob(
-              [
-                JSON.stringify({
-                  status:
-                    'offline'
-                })
-              ],
-              {
-                type:
-                  'application/json'
-              }
-            );
-
-          navigator.sendBeacon(
-            '/api/presence',
-            blob
-          );
-        } catch {}
-      };
-
-    window.addEventListener(
-      'beforeunload',
-      handleBeforeUnload
-    );
-
-    window.addEventListener(
-      'pagehide',
-      handleBeforeUnload
-    );
-
-    return () => {
-      clearInterval(
-        interval
-      );
-
-      window.removeEventListener(
-        'beforeunload',
-        handleBeforeUnload
-      );
-
-      window.removeEventListener(
-        'pagehide',
-        handleBeforeUnload
-      );
+      inFlight = true;
+      try {
+        const result: any = await apiFetchPresence(userIds);
+        if (stopped || !Array.isArray(result?.presence)) return;
+        const byUserId = new Map(
+          result.presence.map((item: any) => [item.userId, item])
+        );
+        setChats((previous) => (previous || []).map((chat) => {
+          let changed = false;
+          const members = (chat.members || []).map((member) => {
+            const fresh: any = byUserId.get(member.id);
+            if (!fresh) return member;
+            if (member.status === fresh.status && member.lastSeen === fresh.lastSeen) return member;
+            changed = true;
+            return { ...member, status: fresh.status, lastSeen: fresh.lastSeen || '' };
+          });
+          return changed ? { ...chat, members } : chat;
+        }));
+      } catch {
+        // Keep the last known presence during transient network failures.
+      } finally {
+        inFlight = false;
+      }
     };
 
-  }, [
-    isLoggedIn,
-    currentUser?.id
-  ]);
+    refreshPresence();
+    const timer = setInterval(refreshPresence, 25000);
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') refreshPresence();
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [isLoggedIn, currentUser?.id, chats]);
+
+  /*
+   * Presence heartbeat.
+   * Send a heartbeat every 20s while visible; mark away while backgrounded.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser) return;
+
+    const sendCurrentPresence = () => {
+      apiSendPresence(document.visibilityState === 'visible' ? 'online' : 'away')
+        .catch(() => {});
+    };
+
+    sendCurrentPresence();
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        apiSendPresence('online').catch(() => {});
+      }
+    }, 20000);
+
+    const handleVisibility = () => {
+      apiSendPresence(document.visibilityState === 'visible' ? 'online' : 'away')
+        .catch(() => {});
+    };
+
+    const handlePageHide = () => {
+      try {
+        const token = getAuthToken();
+        const blob = new Blob(
+          [JSON.stringify({ status: 'offline', token })],
+          { type: 'application/json' }
+        );
+        navigator.sendBeacon('/api/presence', blob);
+      } catch {}
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [isLoggedIn, currentUser?.id]);
 
   /*
    * App settings.
