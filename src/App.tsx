@@ -476,8 +476,8 @@ export default function App() {
         const result: any = await apiFetchPresence(userIds);
         if (stopped || !Array.isArray(result?.presence)) return;
 
-        const presenceById = new Map(
-          result.presence.map((item: any) => [item.userId, item])
+        const presenceById = new Map<string, any>(
+          result.presence.map((item: any): [string, any] => [item.userId, item])
         );
 
         setChats((previous) => (previous || []).map((chat) => ({
