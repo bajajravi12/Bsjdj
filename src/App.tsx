@@ -30,6 +30,7 @@ import {
   apiReactToMessage,
   apiPinMessage,
   apiSendPresence,
+  apiFetchPresence,
   apiGetTyping,
   subscribeRealtimeEvents,
   apiSync,
@@ -448,6 +449,66 @@ export default function App() {
     isLoggedIn,
     currentUser?.id
   ]);
+
+  /*
+   * Refresh chat-member presence from shared D1.
+   * SSE is an instance-local fast path, so polling covers users connected
+   * through different Cloudflare Worker instances.
+   */
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.id) return;
+
+    let stopped = false;
+    let inFlight = false;
+
+    const refreshPresence = async () => {
+      if (stopped || inFlight || document.visibilityState !== 'visible') return;
+
+      const userIds = Array.from(new Set(
+        (chatsRef.current || [])
+          .flatMap((chat) => (chat.members || []).map((member) => member.id))
+          .filter((id) => id && id !== currentUser.id && id !== 'usr-self')
+      ));
+      if (!userIds.length) return;
+
+      inFlight = true;
+      try {
+        const result: any = await apiFetchPresence(userIds);
+        if (stopped || !Array.isArray(result?.presence)) return;
+
+        const presenceById = new Map(
+          result.presence.map((item: any) => [item.userId, item])
+        );
+
+        setChats((previous) => (previous || []).map((chat) => ({
+          ...chat,
+          members: (chat.members || []).map((member) => {
+            const latest: any = presenceById.get(member.id);
+            return latest
+              ? { ...member, status: latest.status, lastSeen: latest.lastSeen }
+              : member;
+          })
+        })));
+      } catch {
+        // Keep the last known presence if the network request fails.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void refreshPresence();
+    const interval = window.setInterval(() => void refreshPresence(), 20000);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') void refreshPresence();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isLoggedIn, currentUser?.id, chats.length]);
 
   /*
    * Realtime SSE subscription.
@@ -1463,8 +1524,8 @@ export default function App() {
             new Blob(
               [
                 JSON.stringify({
-                  status:
-                    'offline'
+                  status: 'offline',
+                  token: getAuthToken() || undefined
                 })
               ],
               {
