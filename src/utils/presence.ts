@@ -16,10 +16,10 @@ export function formatLastSeen(status?: string, lastSeen?: string | number): {
 
   const now = new Date();
 
-  // If lastSeen timestamp is older than 45 seconds (45,000ms), override status to offline!
+  // Heartbeats run every 45 seconds; allow a 90-second grace period.
   if (date) {
     const timeSinceLastSeen = Math.max(0, now.getTime() - date.getTime());
-    if (timeSinceLastSeen >= 45000) {
+    if (timeSinceLastSeen >= 90000) {
       status = 'offline';
     }
   }
